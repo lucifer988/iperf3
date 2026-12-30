@@ -63,27 +63,27 @@ install_with_apt() {
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
     apt-get install -y -q --no-install-recommends \
-        jq iperf3 ethtool iproute2 sysstat bc tar iputils-ping util-linux
+        python3 jq iperf3 ethtool iproute2 sysstat bc tar iputils-ping util-linux
 }
 install_with_dnf() {
     dnf install -y -q epel-release 2>/dev/null || true
-    dnf install -y -q jq iperf3 ethtool iproute sysstat bc tar iputils util-linux
+    dnf install -y -q python3 jq iperf3 ethtool iproute sysstat bc tar iputils util-linux
 }
 install_with_yum() {
     yum install -y -q epel-release 2>/dev/null || true
-    yum install -y -q jq iperf3 ethtool iproute sysstat bc tar iputils util-linux
+    yum install -y -q python3 jq iperf3 ethtool iproute sysstat bc tar iputils util-linux
 }
 install_with_pacman() {
-    pacman -Sy --noconfirm --needed jq iperf3 ethtool iproute2 sysstat bc tar iputils util-linux
+    pacman -Sy --noconfirm --needed python jq iperf3 ethtool iproute2 sysstat bc tar iputils util-linux
 }
 install_with_apk() {
     apk update >/dev/null 2>&1 || true
-    apk add --no-cache jq iperf3 ethtool iproute2 sysstat bc tar iputils-ping util-linux
+    apk add --no-cache python3 jq iperf3 ethtool iproute2 sysstat bc tar iputils-ping util-linux
 }
 install_with_zypper() {
     zypper --non-interactive refresh >/dev/null 2>&1 || true
     zypper --non-interactive install --no-recommends \
-        jq iperf3 ethtool iproute2 sysstat bc tar iputils util-linux
+        python3 jq iperf3 ethtool iproute2 sysstat bc tar iputils util-linux
 }
 
 # 优先按 ID 选择, 不识别则按 ID_LIKE 兜底
@@ -134,7 +134,7 @@ case "$id_lower" in
                 elif command -v zypper >/dev/null 2>&1; then install_with_zypper
                 else
                     warn "未识别的发行版 ($OS_ID), 也找不到已知包管理器"
-                    warn "请手动安装: jq iperf3 ethtool iproute2 sysstat bc tar"
+                    warn "请手动安装: python3 jq iperf3 ethtool iproute2 sysstat bc tar"
                 fi
                 ;;
         esac
@@ -143,10 +143,13 @@ esac
 
 # 3) 检查关键依赖
 MISSING=()
-for cmd in jq iperf3 ethtool ip sysctl awk; do
+for cmd in python3 jq iperf3 ethtool ip sysctl awk; do
     command -v "$cmd" >/dev/null 2>&1 || MISSING+=("$cmd")
 done
 [[ ${#MISSING[@]} -gt 0 ]] && die "依赖缺失: ${MISSING[*]}"
+
+python3 -I -c 'import sys; sys.exit(sys.version_info < (3,8))' || die "需要 Python 3.8 或更新版本"
+[[ -r "$SRC_DIR/iperf3_bench.py" ]] || die "缺少测速模块，请完整解压项目"
 
 # 4) 检查 BBR 内核支持
 say "检查 BBR 支持..."
@@ -168,6 +171,8 @@ chmod 755 /var/log/iperf3-tune
 
 # 6) 安装脚本
 say "安装脚本到 ${INSTALL_DIR}/"
+install -d "${INSTALL_DIR}"
+install -m 0644 "${SRC_DIR}/iperf3_bench.py" "${INSTALL_DIR}/iperf3_bench.py"
 install -m 0755 "${SRC_DIR}/iperf3-tune.sh"  "${INSTALL_DIR}/iperf3-tune"
 install -m 0755 "${SRC_DIR}/iperf3-tuned.sh" "${INSTALL_DIR}/iperf3-tuned"
 # daemon 脚本会 source 主脚本, 它通过 $SCRIPT_DIR 寻找, 我们打个兼容符号
@@ -199,50 +204,15 @@ cat <<EOF
 
 ${C_BOLD}========== 安装完成 ==========${C_RESET}
 
-下一步:
+先在授权的对端运行 iperf3 -s。以下 1000 代表实际下行容量，单位 Mbps。
+  iperf3-tune bench --peak --server HOST --bandwidth 1000 --json > normal.json
+  iperf3-tune bench --peak --server HOST --bandwidth 1000 --baseline normal.json --json > evening.json
 
-${C_BOLD}# 1) 仅检测当前系统瓶颈 (不修改任何东西)${C_RESET}
-  sudo iperf3-tune detect
-
-${C_BOLD}# 2) 仅本机调优, 不跑测试${C_RESET}
-  sudo iperf3-tune tune --profile aggressive
-
-${C_BOLD}# 3) 完整流程: 检测 + 调优 + (远端同步) + 测试${C_RESET}
-  sudo iperf3-tune optimize \\
-      --server 1.2.3.4 \\
-      --ssh-host 1.2.3.4 --ssh-key ~/.ssh/id_rsa \\
-      --profile aggressive --time 30 --repeats 3
-
-${C_BOLD}# 4) 启用每周自动重新优化 + 6 小时金丝雀监控${C_RESET}
-  sudo iperf3-tuned init        # 交互式配置
-  sudo iperf3-tuned install     # 安装 systemd timer
-
-${C_BOLD}# 5) 不满意?随时回退${C_RESET}
+上行请改用 --direction forward 并填写上行带宽。测试会占用带宽，请留意流量费用。
+默认只测连接，系统调优需单独执行。建议先预演。
+  sudo iperf3-tune tune --peak --dry-run
+  sudo iperf3-tune tune --peak
   sudo iperf3-tune rollback
 
-profile 三档区别:
-  - balanced   : 64MB 缓冲区,  适合 1G/2.5G 链路
-  - aggressive : 256MB 缓冲区, 适合 10G 链路 (推荐)
-  - extreme    : 1GB 缓冲区,   适合 25G+ 或长肥管道, 业务影响显著
-
-${C_BOLD}v3.0.0 新特性（NIC 目标反馈闭环）：${C_RESET}
-  ★ --scan* 先单流参数寻优，未达到目标利用率自动进入多流寻优
-  ★ 默认 NIC 目标为 85%，可用 --target-utilization 调整；state.json 记录停止原因
-
-${C_BOLD}v2.7.0 新特性 (生产安全加固):${C_RESET}
-  ★ 默认不再自动装依赖 (缺啥提示你装; 需要时显式 --auto-install)
-  ★ --dry-run 预演: 只打印将修改的内容, 完全不动系统
-  ★ 改系统前列影响清单 + 二次确认; 无 tty 不再静默执行 (需 --yes)
-  ★ SSH 不可达 / 无主网卡 时优雅降级, 不再中途崩溃
-  ★ 密码安全: 推荐 --ssh-key / --ssh-ask-pass; --detach 不再在 ps 暴露明文
-v2.6.0 新特性 (双端 CPU 寻优 + 零拷贝发送端感知):
-  ★ --scan-cpu 两端都扫 (iperf3 -A n/m 同时绑本端与远端 server 核)
-  ★ -Z 零拷贝: -R 下经协商作用在 server, 并核实 server iperf3 版本
-v2.5.0 新特性 (单流自动寻优):
-  ★ --scan 自动扫描 拥塞算法+窗口+CPU, 选最优组合
-  ★ -R 方向感知: server 是发送端, 拥塞扫描自动作用在 server
-v2.4.0 新特性 (单流专项):
-  ★ --single 仅测单流; 自动绑核 (NUMA 对齐) + 按 BDP 自动算窗口 + 零拷贝
-  ★ --mtu 9000 一键 jumbo frame (本机 + 远端同步)
-  ★ tune 时停 irqbalance 保持 IRQ 亲和; rollback 自动恢复
+详情见压缩包内 README.md。未启用任何定时任务。
 EOF

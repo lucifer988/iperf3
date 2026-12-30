@@ -1,156 +1,7 @@
 #!/usr/bin/env bash
-#
-# iperf3-tune.sh — iperf3 高速低重传优化工具 (v3.0.0)
-#
-# 目标: 最大化 iperf3 测得带宽 (尤其单流 -R 下行), 最小化重传率。
-# 调优偏激进, 但默认对生产环境更克制、更可控、可预演、可回退。
-#
-# v3.0.0 改动: ★ 以 NIC 目标利用率为反馈的闭环寻优 ★
-#   1. --scan* 先完成单流参数寻优, 再按 NIC 目标利用率决定是否自动进入多流寻优。
-#   2. 单流达到目标(默认 NIC 的 85%)立即停止; 未达到则自动尝试 -P 1/2/4/8/16/32。
-#   3. 最终 state.json 合并单流和多流样本, 保存阶段、目标、利用率和停止原因, 便于审计。
-#   4. --single 仍严格只测单流; NIC 速率无法读取时不伪造利用率, 但 scan 仍会继续多流验证。
-#
-# v2.9.5 及更早版本的修复记录见 git/发行包历史。
-#   1. ★★★ 修复 "/proc/sys/net 不可写" 误报: 不再用不可靠的目录 -w 判断, 改为无副作用试写
-#          一个标量 sysctl; 并在应用后真正读回验证 rmem/wmem_max、拥塞算法、qdisc 是否生效。
-#   2. ★★★ 修复 "多流没有意义" 的误导结论: 单流寻优(--scan/--single)根本没测 -P 2/4/8,
-#          不再伪造 "多流提升 0.0% (1流→1流)", 改为明确提示"未测多流"并给出手动测试命令。
-#   3. ★ 安装文档改用 bash install.sh (不依赖可执行位/shebang, 规避 "command not found")。
-#   注: tuning_impact_items 崩栈已在 2.9.4 修复; 拥塞算法切换会读回校验(2.9.3)。
-#
-# v2.9.4 改动 (vs 2.9.3): ★ 实测日志反馈修复 ★
-#   1. ★★★ 修复 tuning_impact_items 崩栈: items+=("...$([[ ENABLE_LRO ]] && echo)...") 里
-#          内嵌命令替换在 ENABLE_LRO=0 时退出码 1, set -e 下让赋值失败触发 ERR trap。改为预算变量。
-#   2. ★★★ 窗口改按"实测吞吐"定容: 连通性探测顺带测出真实链路速率, 用户没给 --bandwidth 时
-#          据此估窗口(实测×2, 不超 NIC 标称), 不再用网卡 10G 标称把窗口算成 96M。
-#          实测: 该改动把 0.5GB 内存机上 30s 测试从塌到个位数 → 稳定贴合真实链路。
-#   3. ★★★ 内存感知上限按可用内存分级收紧: <1GB 用 12%、1~4GB 用 20%、≥4GB 用 30%,
-#          杜绝大窗口在低内存机持续传输时把吞吐拖崩。
-#   4. ★★ 窗口候选倍数加入 0.5×BDP, 受限链路上能扫到更小更稳的窗口 (不再只剩一个候选)。
-#
-# v2.9.3 改动 (vs 2.9.2): ★ 修复实测崩溃 + SSH 密码认证 + 连通性快速失败 ★
-#   1. ★★★ 修复 measure_rtt 等在 set -Eeuo pipefail 下崩溃: 管道里 grep 无匹配返回 1,
-#          pipefail 把裸赋值置失败触发 errexit 让整脚本崩栈 (用户实测的根因)。一律 || true。
-#   2. ★★★ SSH 密码模式强制走密码认证 (PreferredAuthentications=password、关 pubkey/agent),
-#          否则 ssh 先试 publickey 直接报 "Permission denied (publickey)", 密码根本没用上。
-#   3. ★★★ 正式测试/扫描前先做 3s 连通性探测: 连不上就立刻带 iperf3 真实原因失败,
-#          不再浪费 1~2 分钟扫描全 0 并打印误导性 "最优"。
-#   4. ★★ 窗口绝对上限回调到 96M (够单流高 RTT 打满 ~2G), 内存感知上限改为按"是否单流"
-#          区分: 单流用满 40% 内存预算, 多流再除以并发数(≤8) 防低内存机 OOM。
-#   5. ★ 针对"2G 拉满单线程"目标: 强烈建议显式 --bandwidth 2000, 否则会用 NIC 标称(可能 10G)
-#          估窗口再被上限夹小; 给了 --bandwidth 才能按真实 BDP 精确定窗。
-#
-# v2.9.2 改动 (vs 2.9.1): ★ 低内存/高 RTT 实战修复 + 可诊断性 ★
-#   1. ★★★ iperf3 失败原因不再被吞: run_iperf3 保留 stderr, 失败时打印 iperf3 真实报错
-#          (-J 的 .error 或 stderr), 不再只是 "第 N 次测试失败" 让人无从排查。
-#   2. ★★★ 窗口绝对上限降到 32M (≤2G 链路足够), 并新增"内存感知"上限: 单窗口不超过
-#          可用内存的 40%, 低内存机 (如 0.5GB 可用) 不再被大窗口拖垮。
-#   3. ★★ install.sh 安装后打印实际版本 + 跑 selftest, 并在 PATH 指向旧二进制时告警,
-#          避免再出现"装了新版却跑到 /usr/local/sbin 旧版"的情况。
-#
-# v2.9.1 改动 (vs 2.9.0): ★ 全失败处理再加固 (消除任何歧义) ★
-#   1. find_optimal_parallel 无成功样本时由 return 0 改为 return 1, 即使被单独调用,
-#      函数本身也以非零返回, 不可能再让调用方误判成功。
-#   2. cmd_bench 显式捕获其返回码 (opt_rc), 与 best!=null 双重判定; 任一表明失败即
-#      写 status:"failed" 并 die (非零退出)。
-#   3. state.best 在多流全失败但单流成功时回退到单流结果, null 不再向 status/分析下游传播。
-#
-# v2.9.0 改动 (vs 2.8.0): ★ 生产安全与正确性加固 (基于 code review) ★
-#   1. ★★★ 全失败不再误判成功: 单流+多流测试若无任何成功样本, 写入 status:"failed"
-#          的状态 JSON 并以非零退出, 不再打印 "最优: null 流" 误导自动化系统。
-#   2. ★★★ 拥塞算法切换失败真正算失败: set_sender_congestion 现在读回校验是否生效,
-#          失败 return 1; 扫描会正确跳过未生效的算法; state 记录 effective_congestion。
-#   3. ★★★ 网卡改动完整可回退: 备份并在 rollback 中还原 offload(含 LRO)/ring buffer/
-#          RPS/XPS/IRQ 亲和; LRO 默认不再开启 (转发/桥接/虚拟化不友好), 需 --enable-lro。
-#   4. ★★★ 新增 --no-nic-tune: 只调 sysctl, 完全不动网卡硬件 (offload/ring/RPS/IRQ)。
-#   5. ★★★ CPU mask 不再溢出: 用逗号分组的 32bit cpumask 生成器, 64C/128C/192C 机器
-#          的 RPS/XPS/IRQ 亲和不再因 bash 位移回绕而配错。
-#   6. ★★ 远端脚本路径改用远端 mktemp 私有文件 (0600), 路径记录在本地 state, 不再用固定
-#          /tmp/iperf3-tune.sh, 避免多用户机器上的覆盖/竞争/符号链接风险。
-#   7. ★ iperf3-tuned 守护安装前检测 systemd, 非 systemd 系统给出明确报错而非中途失败。
-#
-# v2.8.0 改动 (vs 2.7.2): ★ 修复 TCP 窗口算过大导致 iperf3 跑不起来 ★
-#   1. ★★★ 窗口不再无上限: 自动窗口从 2.5×BDP 改为 2.0×BDP, 并新增绝对上限
-#          WINDOW_MAX (默认 64M, 可 --window-max 改)。1G 宽带 BDP 很小, 64M 远够,
-#          根因是网卡标称 10G/25G 被当成实际带宽算出几百 MB 窗口。
-#   2. ★★★ 窗口与内核缓冲上限联动: 设 -w 前夹到 min(算出值, net.core.wmem_max,
-#          net.core.rmem_max), 保证请求值不超内核上限, 杜绝"窗口设置失败/被静默裁剪"。
-#   3. ★★★ 系统缓冲仍是默认小值时(< 2MiB)不再硬塞 -w, 而是不带 -w 交给内核自动扩张
-#          (autotune 比钉死一个小窗口吞吐更好); 提示先 tune 调大缓冲。
-#   4. ★★ 手动 --window 现在校验+夹取: 格式不对则忽略并回退自动; 超内核上限自动夹小
-#          (并告警), 不再直接把 iperf3 跑挂。
-#   5. ★★ --scan-window 候选同样按上限夹取去重, 不会再生成跑不起来的超大候选。
-#   6. ★ 新增 --window-max SIZE 覆盖窗口绝对上限 (默认 64M)。
-#
-# 用法:
-#   iperf3-tune.sh detect                                    # 仅检测瓶颈 (只读, 不改系统)
-#   iperf3-tune.sh tune [--profile aggressive|extreme]       # 仅应用本机优化
-#   iperf3-tune.sh bench --server IP [--port N] [--time S]   # 仅跑测试 (不改系统)
-#   iperf3-tune.sh optimize --server IP [...]                # 完整流程
-#   iperf3-tune.sh rollback                                  # 回退
-#   iperf3-tune.sh status                                    # 状态
-#
-# v2.7.2 改动 (vs 2.7.1): SSH 不可达时不再反复超时
-#   1. ★ SSH 可达性缓存此前在 $() 子shell里赋值会丢失, 导致 SSH 不可达时每个远端
-#        枚举/拥塞/CPU helper 都重新探测一次 (每次最多等 ConnectTimeout 秒, --scan 下
-#        可能累计数分钟卡顿)。新增 prime_ssh_reachable(): 在父 shell 先探一次并缓存,
-#        子shell直接继承结果, 远端不可达时整轮只等一次。
-#
-# v2.7.1 改动 (vs 2.7.0): bug 修复
-#   1. ★ 修复 iperf3-tuned init 报 "未知命令: init": 守护脚本此前用主脚本不识别的
-#        命令名 init 调 parse_args, 导致定时任务初始化失败。改为用合法占位命令解析
-#        选项后再修正 CMD, init 现可正常写入 /etc/iperf3-tune/config.json
-#
-# v2.7.0 改动 (vs 2.6.0): ★ 生产安全加固 ★
-#   1. ★★★ 自动装依赖默认关闭: 不再默认 apt/yum/dnf/pacman 装包。缺依赖时只给出
-#          手动安装命令并退出; 需要时显式 --auto-install 才会安装 (生产更可控)
-#   2. ★★★ 新增 --dry-run: 预演模式, 打印将要修改的 sysctl/网卡/远端动作但不实际执行
-#   3. ★★★ 优雅降级: 启动期 preflight 统一检查 (OS / root / sysfs / procfs),
-#          一次性给出清晰可操作的错误, 而非中途崩溃打印调用栈
-#   4. ★★★ SSH 不可达时优雅降级: 远端枚举/调优全部经统一可达性探测短路, 失败只 warn
-#          并跳过远端步骤继续本地, 不再因一条 ssh 命令非零而提前退出
-#   5. ★★ 主网卡探测失败不再 die: 返回空让调用方决定; 仅真正需要网卡的调优步骤跳过并提示
-#   6. ★★ 改系统前显式列清单 + 二次确认: 明确告知会停 irqbalance / 改 MTU / 换拥塞算法 /
-#          写 /etc/sysctl.d 等影响项; 非交互且无 --yes 时直接拒绝而非默默执行
-#   7. ★★ 命令行密码加固: --ssh-pass 会告警(进 history/ps/审计); 新增 --ssh-ask-pass 交互读取;
-#          --detach 时把命令行密码转存为 600 临时文件再后台跑, 避免 ps 暴露明文
-#
-# v2.6.0 改动 (vs 2.5.0): 双端 CPU 寻优 + 零拷贝发送端严格感知
-#   1. ★★★ --scan-cpu 现在两端都扫: 用 iperf3 -A n/m 同时绑本端核(n)与远端 server 核(m),
-#          发送端优先 (reverse 下先扫 server 发送核, 再扫本机接收核)
-#   2. ★★★ --cpu-remote N 手动指定远端 server 绑核; 远端候选核经 SSH 读 server NUMA 枚举
-#   3. ★★ reverse + SSH 时自动为发送端(server)选一个核并下发 (即使不扫描)
-#   4. ★★ 零拷贝发送端严格感知: 明确 -Z 在 -R 下作用于 server (协商下发, server 用 sendfile),
-#          并经 SSH 核实 server 端 iperf3 版本; 报告实际作用端
-#
-# v2.5.0 改动 (vs 2.4.0): 单流自动寻优 + 方向感知
-#   1. ★★★ --scan / --scan-window / --scan-congestion / --scan-cpu:
-#          贪心顺序 拥塞算法→窗口→CPU 自动扫描选最优组合 (按带宽×重传评分)
-#   2. ★★★ 方向感知: -R 下发送端=server, 拥塞算法扫描自动作用在 server (经 SSH)
-#   3. ★★ 窗口扫描以 BDP 为锚生成多个倍数候选, 可用 --window-list 自定义
-#   4. ★★ optimize 在 reverse 下明确把 server 端调优标为重点
-#   5. ★ 扫描阶段用更短时长(--scan-time/--scan-repeats)加速, 最优组合再正式确认
-#
-# v2.4.0 改动 (vs 2.3.0): 单流专项优化
-#   1. ★★★ 新增 --single: 仅测单流 (max-parallel=1)
-#   2. ★★★ 单流自动绑核: 取网卡所在 NUMA node 的核, taskset + iperf3 -A; 多流不绑
-#   3. ★★★ 按 RTT/BDP 自动算 TCP 窗口 (2.5×BDP), iperf3 -w; 可用 --window/--bandwidth 覆盖
-#   4. ★★ iperf3 -Z 零拷贝默认开 (省发送侧 CPU), --no-zerocopy 关闭
-#   5. ★★ tune 时停 irqbalance, 保持 IRQ 亲和稳定; rollback 时恢复
-#   6. ★ --mtu N 设置 jumbo frame (本机 + 远端同步), rollback 还原
-#
-# v2.3.0 改动 (vs 2.2.0):
-#   1. ★★★ 新增 install_dependencies(): 多发行版自动安装缺失依赖
-#      支持 Debian/Ubuntu/Mint/Kali (apt), RHEL/CentOS/Rocky/Alma/Fedora/Amazon (dnf|yum),
-#      Arch/Manjaro (pacman), Alpine (apk), openSUSE/SLES (zypper)
-#   2. ★★★ check_dependencies 在 root 下自动调用 install, 远端 tune 不再因 ethtool 缺失而失败
-#   3. ★ 新增 --no-auto-install 显式禁用自动安装
-#   4. ★ 远端 SSH tune 上传脚本前先 ensure_remote_deps, 提前在远端装好依赖
-#   5. ★ profile 默认对单流 -R 友好: aggressive 提高 tcp_notsent_lowat 默认值,
-#      让发送侧 (server) 在单流下少阻塞
-#   6. ★ aggressive 增加 tcp_window_clamp 上调, 避免单流被 16MB 默认窗口卡住
-#
+# iperf3-tune 3.1.0 — Linux TCP 调优与测量
+# peak 为可选档。测速使用独立连接，系统设置仅由 tune / optimize 应用。
+# 单流、多流和时段对比的测量规则详见 README.md。
 
 set -Eeuo pipefail
 shopt -s nullglob
@@ -158,10 +9,16 @@ shopt -s nullglob
 # ---------------------------------------------------------------------------
 # 常量
 # ---------------------------------------------------------------------------
-readonly VERSION="3.0.0"
+readonly VERSION="3.1.0"
+export LC_NUMERIC=C
 readonly SCRIPT_PATH="${BASH_SOURCE[0]}"
 readonly SCRIPT_NAME="$(basename "${SCRIPT_PATH}")"
 
+readonly ENGINE="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)/iperf3_bench.py"
+if [[ $EUID -ne 0 ]]; then
+    _home="${XDG_STATE_HOME:-${HOME:-.}/.local/state}/iperf3-tune"
+    : "${IPERF3_TUNE_CONFIG_DIR:=$_home/config}" "${IPERF3_TUNE_STATE_DIR:=$_home}" "${IPERF3_TUNE_LOG_DIR:=$_home/log}"
+fi
 readonly CONFIG_DIR="${IPERF3_TUNE_CONFIG_DIR:-/etc/iperf3-tune}"
 readonly STATE_DIR="${IPERF3_TUNE_STATE_DIR:-/var/lib/iperf3-tune}"
 readonly LOG_DIR="${IPERF3_TUNE_LOG_DIR:-/var/log/iperf3-tune}"
@@ -190,7 +47,7 @@ PORT=5201
 DURATION=30
 REPEATS=3
 MAX_PARALLEL=32
-PROFILE="aggressive"        # balanced | aggressive | extreme
+PROFILE="aggressive"        # peak | balanced | aggressive | extreme
 DIRECTION="reverse"         # reverse(下行) | forward(上行)
 CONGESTION="bbr"
 MSS=1448
@@ -199,25 +56,19 @@ MSS=1448
 WINDOW=""                  # 手动 TCP 窗口 (如 96M); 空=按 BDP 自动计算
 WINDOW_MAX="96M"           # v2.9.3: 绝对上限 96M — 够单流在高 RTT 下打满 ~2G (2Gbit×200ms≈48MB BDP×2)
                            #         实际还会被"内核 wmem/rmem 上限"和"内存感知上限"进一步夹小
-WINDOW_MULT="2.0"          # v2.8.0: 自动窗口倍数 = WINDOW_MULT × BDP (原 2.5, 降到 2.0 更稳)
-readonly WINDOW_AUTOTUNE_MIN=2097152  # v2.8.0: 内核缓冲低于此(2MiB)时不固定 -w, 交给内核自动调更稳
 BANDWIDTH=0                # 链路容量提示 Mbit/s, 用于自动算窗口; 0=用 NIC 标称速率
-PROBE_MBPS=0               # v2.9.4: 连通性探测实测吞吐 (Mbit/s); 用户没给 --bandwidth 时据此定窗口
 MTU=""                     # 设置网卡 MTU (如 9000 开 jumbo frame); 空=不改
 PIN_CPU=""                 # 单流绑定的 本机 CPU 核; 空=自动取 NIC 所在 NUMA node
-REMOTE_PIN_CPU=""          # 单流绑定的 远端(server) CPU 核; 经 iperf3 -A n/m 下发; 空=按需自动/不绑
+REMOTE_PIN_CPU=""          # 单流绑定的 远端(server) CPU 核; 经 iperf3 -A n,m 下发; 空=按需自动/不绑
 ZEROCOPY=1                 # iperf3 -Z 零拷贝 (默认开, 单流省 CPU)
 SINGLE_ONLY=0              # 仅测单流 (等价 --max-parallel 1)
-IPERF3_WINDOW=""           # 运行期解析出的窗口 (内部用)
-
 # ---- v2.5.0: 单流自动寻优 (扫描) ----
 SCAN_WINDOW=0              # 扫描多个 TCP 窗口取最优
 SCAN_CONGESTION=0          # 扫描多个拥塞算法取最优 (作用在发送端)
-SCAN_CPU=0                 # 扫描多个 CPU 核取最优 (两端都扫, 发送端优先)
+SCAN_CPU=0                 # 扫描多个 CPU 核取最优 (先本机后远端)
 SCAN_ALL=0                 # 等价同时开三个扫描
-SCAN_REQUESTED=0           # v3.0.0: scan 请求与 SINGLE_ONLY 解耦
 WINDOW_LIST=""             # 自定义窗口列表 (逗号分隔, 如 32M,64M,128M); 空=按 BDP 生成
-CONGESTION_LIST=""         # 自定义拥塞算法列表 (逗号分隔); 空=自动探测可用的 bbr/cubic/bbr2
+CONGESTION_LIST=""         # 自定义拥塞算法列表 (逗号分隔); 空=默认算法、bbr 和 cubic
 SCAN_TIME=10               # 扫描阶段每次测试时长 (比正式短, 加快寻优)
 SCAN_REPEATS=1             # 扫描阶段每点重复次数
 
@@ -252,10 +103,12 @@ SSH_REACHABLE=-1           # SSH 可达性缓存: -1 未检测 / 0 不可达 / 1
 REMOTE_SUDO_MODE="unknown" # 远端提权模式: root | sudo-nopass | sudo-pass | none | unknown
 REMOTE_IPERF3_STARTED=0      # 本次流程是否临时拉起了远端 iperf3 -s
 _SSH_PASS_TMP=""           # 内部: --ssh-ask-pass 生成的临时密码文件, 退出时清理
-PRIMARY_IFACE=""
-# v3.0.0: adaptive scan 的反馈控制变量; 仅在闭环调度期间启用
-ADAPTIVE_TARGET_BW=0
-ADAPTIVE_STOP_REASON=""
+PRIMARY_IFACE="${PRIMARY_IFACE:-}"
+SINGLE_TARGET=80
+MIN_STABILITY=85
+MIN_RETENTION=85
+PEAK_BASELINE=""
+NO_PACING=0
 
 # ---------------------------------------------------------------------------
 # 日志
@@ -342,16 +195,11 @@ preflight_check() {
     fi
 
     # 3) 改系统的命令需要 root
-    if cmd_mutates_system "$cmd"; then
+    if [[ $DRY_RUN -ne 1 ]] && cmd_mutates_system "$cmd"; then
         if [[ $EUID -ne 0 ]]; then
             die "命令 '${cmd}' 会修改系统配置, 需要 root: sudo $SCRIPT_NAME ${cmd} ..."
         fi
-        # 4) 容器/受限环境: sysctl 真的写不动时提前提示 (用无副作用试写, 不再用不可靠的目录 -w 判断)
         if [[ "$cmd" == "tune" || "$cmd" == "optimize" ]]; then
-            if ! sysctl_writable; then
-                warn "sysctl 写入测试失败 (容器或受限内核?): sysctl 调优可能无效"
-                warn "  如在容器内, 请在宿主机执行, 或赋予 --privileged / CAP_NET_ADMIN"
-            fi
             if [[ ! -d /sys/class/net ]]; then
                 warn "/sys/class/net 不存在或不完整: 网卡相关优化将被跳过"
             fi
@@ -453,25 +301,6 @@ _nic_feat_state() {
     local iface="$1" long="$2"
     ethtool -k "$iface" 2>/dev/null | awk -F': ' -v f="$long" '
         $1==f { v=$2; sub(/ \[fixed\]/,"",v); gsub(/ /,"",v); print v; exit }'
-}
-
-pct() {
-    awk -v a="$1" -v b="$2" 'BEGIN {
-        if (b+0 == 0) { print "0.00"; exit }
-        printf "%.2f", (a+0)/(b+0)*100
-    }'
-}
-
-median() {
-    [[ $# -eq 0 ]] && { echo 0; return; }
-    printf '%s\n' "$@" | sort -g | awk '
-        { a[NR]=$1 }
-        END {
-            if (NR==0) { print 0; exit }
-            if (NR%2==1) printf "%.4f\n", a[(NR+1)/2]
-            else printf "%.4f\n", (a[NR/2] + a[NR/2+1]) / 2
-        }
-    '
 }
 
 # ---------------------------------------------------------------------------
@@ -586,6 +415,7 @@ map_pkg_name() {
             ;;
         arch)
             case "$cmd" in
+                python3) echo "python" ;;
                 ip|tc|ss) echo "iproute2" ;;
                 mpstat)   echo "sysstat" ;;
                 sshpass)  echo "sshpass" ;;
@@ -733,7 +563,10 @@ install_dependencies() {
 # 检查依赖. v2.7.0: 默认不自动安装。仅当显式 --auto-install 且 root 时才装包。
 check_dependencies() {
     local need=("$@")
-    [[ ${#need[@]} -eq 0 ]] && need=(jq iperf3 ethtool ip awk sed grep sort tee)
+    if (( ${#need[@]} == 0 )); then
+        need=(jq iperf3 ip awk sed grep sort tee)
+        [[ "$PROFILE" == peak ]] || need+=(ethtool)
+    fi
 
     local missing=()
     for c in "${need[@]}"; do
@@ -776,10 +609,10 @@ check_dependencies() {
 }
 
 _print_manual_install_hint() {
-    err "    Debian/Ubuntu: apt-get install -y jq iperf3 ethtool iproute2 sysstat"
-    err "    RHEL/CentOS:   yum install -y jq iperf3 ethtool iproute sysstat"
-    err "    Arch:          pacman -S jq iperf3 ethtool iproute2 sysstat"
-    err "    Alpine:        apk add jq iperf3 ethtool iproute2 sysstat"
+    err "    Debian/Ubuntu: apt-get install -y python3 jq iperf3 ethtool iproute2 sysstat"
+    err "    RHEL/CentOS:   yum install -y python3 jq iperf3 ethtool iproute sysstat"
+    err "    Arch:          pacman -S python jq iperf3 ethtool iproute2 sysstat"
+    err "    Alpine:        apk add python3 jq iperf3 ethtool iproute2 sysstat"
 }
 
 # 探测主网卡 (三级 fallback)。
@@ -854,312 +687,15 @@ ensure_dirs() {
 }
 
 # ---------------------------------------------------------------------------
-# v2.4.0: 单流优化辅助
-# ---------------------------------------------------------------------------
-# 选一个网卡所在 NUMA node 上的 CPU 核 (尽量避开 CPU0)
-pick_pin_cpu() {
-    local iface="$1" node cpulist first second
-    node=$(cat "/sys/class/net/$iface/device/numa_node" 2>/dev/null || echo -1)
-    if [[ "$node" =~ ^[0-9]+$ ]] && [[ -r "/sys/devices/system/node/node$node/cpulist" ]]; then
-        cpulist=$(cat "/sys/devices/system/node/node$node/cpulist")
-    else
-        cpulist="0-$(( $(nproc) - 1 ))"
-    fi
-    first=$(echo "$cpulist" | awk -F'[,-]' '{print $1}')
-    if [[ "$first" == "0" ]]; then
-        second=$(echo "$cpulist" | awk -F'[,-]' '{print $2}')
-        [[ -n "$second" ]] && first="$second"
-    fi
-    echo "${first:-0}"
-}
-
-# v2.8.0: 把人类可读大小 (96M / 64K / 1G / 1048576) 解析成字节整数; 非法输入返回 0
-to_bytes() {
-    awk -v s="$1" 'BEGIN{
-        s=toupper(s); gsub(/[ \t]/,"",s);
-        if(s ~ /^[0-9]+(\.[0-9]+)?[KMG]?$/){
-            u=""; if(s ~ /[KMG]$/){u=substr(s,length(s),1); s=substr(s,1,length(s)-1)}
-            v=s+0;
-            if(u=="K")v*=1024; else if(u=="M")v*=1048576; else if(u=="G")v*=1073741824;
-            printf "%d", v;
-        } else { print 0 }
-    }'
-}
-
-# v2.8.0: 字节 → 形如 "16M" 的整数 MiB (至少 1M)
-to_human_mib() {
-    awk -v b="$1" 'BEGIN{ m=int(b/1048576 + 0.5); if(m<1)m=1; printf "%dM", m }'
-}
-
-# v2.8.0: 当前内核 SO_*BUF 上限 (字节) = min(wmem_max, rmem_max); 读不到任一返回另一个; 都读不到返回 0
-kernel_buf_cap() {
-    local w r
-    w=$(sysctl -n net.core.wmem_max 2>/dev/null || echo 0)
-    r=$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)
-    [[ "$w" =~ ^[0-9]+$ ]] || w=0
-    [[ "$r" =~ ^[0-9]+$ ]] || r=0
-    if   (( w > 0 && r > 0 )); then echo $(( w < r ? w : r ))
-    elif (( w > 0 ));         then echo "$w"
-    elif (( r > 0 ));         then echo "$r"
-    else echo 0; fi
-}
-
-# v2.9.2: 可用内存字节数 (MemAvailable); 读不到回 0
-available_ram_bytes() {
-    local kb
-    kb=$(awk '/^MemAvailable:/{print $2; exit}' /proc/meminfo 2>/dev/null)
-    [[ "$kb" =~ ^[0-9]+$ ]] && echo $(( kb * 1024 )) || echo 0
-}
-
-# v2.8.0: 把期望窗口字节数夹到安全区间, 杜绝 iperf3 -w 设过大跑不起来。
-#   上限 = min(WINDOW_MAX[仅自动计算时], 内核 wmem/rmem 上限, 可用内存×0.4)
-#   若内核缓冲还是默认小值 (< WINDOW_AUTOTUNE_MIN) 则返回 0
-#     → 调用方据此"不加 -w", 交给内核自动扩张 (比钉死一个小窗口吞吐更好)
-# 入参: $1=期望字节数  $2=是否套用绝对上限 WINDOW_MAX (1=是[默认, 自动计算用], 0=否[手动 --window 用])
-# 出参: 安全字节数 (0 = 不要设 -w)
-clamp_window_bytes() {
-    local want="$1" apply_abs="${2:-1}"
-    [[ "$want" =~ ^[0-9]+$ ]] || { echo 0; return 0; }
-    local cap_abs cap_kern cap_ram
-    cap_abs=$(to_bytes "$WINDOW_MAX"); (( cap_abs > 0 )) || cap_abs=$((96*1048576))
-    cap_kern=$(kernel_buf_cap)
-
-    (( apply_abs == 1 && want > cap_abs )) && want=$cap_abs   # 绝对上限(仅自动)
-
-    # v2.9.2/2.9.4: 内存感知上限 — 防低内存机被大窗口拖垮 (实测: 0.5GB 机上 96M 窗口在
-    # 30s 持续传输时把吞吐从 700Mbps 拖崩到个位数)。可用内存越小, 占比越保守。
-    #   单流: 可用内存 ≥4GB 用 30%; 1~4GB 用 20%; <1GB 用 12%
-    #   多流: 再除以 min(MAX_PARALLEL,8)
-    cap_ram=$(available_ram_bytes)
-    if (( cap_ram > 0 )); then
-        local frac_num=3 frac_den=10                 # 默认 30%
-        if   (( cap_ram < 1073741824 )); then frac_num=12; frac_den=100   # <1GB → 12%
-        elif (( cap_ram < 4294967296 )); then frac_num=20; frac_den=100   # 1~4GB → 20%
-        fi
-        local div=1
-        if [[ ${SINGLE_ONLY:-0} -ne 1 && ${SCAN_WINDOW:-0} -ne 1 && ${SCAN_CONGESTION:-0} -ne 1 \
-              && ${SCAN_CPU:-0} -ne 1 && ${SCAN_ALL:-0} -ne 1 ]]; then
-            div=${MAX_PARALLEL:-1}; (( div > 8 )) && div=8; (( div < 1 )) && div=1
-        fi
-        local ram_lim=$(( cap_ram * frac_num / frac_den / div ))
-        (( ram_lim >= 262144 && want > ram_lim )) && want=$ram_lim
-    fi
-
-    if (( cap_kern > 0 )); then
-        if (( cap_kern < WINDOW_AUTOTUNE_MIN )); then
-            echo 0; return 0                         # 缓冲太小: 不固定 -w, 交给 autotune
-        fi
-        (( want > cap_kern )) && want=$cap_kern      # 不超内核上限 → 内核不会裁剪
-    fi
-
-    (( want < 262144 )) && want=262144               # 下限 256K 保护
-    echo "$want"
-}
-
-# 由带宽(Mbit/s)和 RTT(ms) 算 WINDOW_MULT×BDP 的窗口并夹到安全区间, 输出形如 "16M";
-# 若当前内核缓冲过小不宜固定窗口, 输出空字符串 (调用方据此不加 -w)
-calc_window_human() {
-    local mbit="$1" rtt_ms="$2" want safe
-    want=$(awk -v b="$mbit" -v r="$rtt_ms" -v m="$WINDOW_MULT" 'BEGIN{
-        printf "%d", (b*1000000/8)*(r/1000)*m
-    }')
-    safe=$(clamp_window_bytes "$want")
-    if [[ "$safe" == "0" ]]; then echo ""; else to_human_mib "$safe"; fi
-}
-
-# 解析单流绑核与窗口, 设置全局 PIN_CPU / IPERF3_WINDOW
-resolve_pin_and_window() {
-    local iface; iface=$(detect_primary_iface) || iface=""
-    [[ -z "$PIN_CPU" ]] && PIN_CPU=$(pick_pin_cpu "$iface")
-
-    # v2.6.0: reverse 下发送端是 server, 若有 SSH 且未指定, 自动选远端发送核 (经 -A n/m 下发)
-    if sender_is_remote && [[ -z "$REMOTE_PIN_CPU" ]]; then
-        local rc; rc=$(remote_cpu_candidates | awk '{print $1}')
-        if [[ -n "$rc" ]]; then
-            REMOTE_PIN_CPU="$rc"
-            log "远端发送核(自动): server CPU ${C_BOLD}${REMOTE_PIN_CPU}${C_RESET} (经 iperf3 -A n/m 下发)"
-        fi
-    fi
-
-    local _pin_tail="本机核 ${C_BOLD}${PIN_CPU}${C_RESET}${REMOTE_PIN_CPU:+  远端核 ${C_BOLD}${REMOTE_PIN_CPU}${C_RESET}}; 零拷贝=$([[ $ZEROCOPY -eq 1 ]] && echo on || echo off)"
-
-    # v2.8.0: 手动窗口先校验格式, 再按内核缓冲上限夹取, 杜绝设过大跑不起来
-    if [[ -n "$WINDOW" ]]; then
-        local _wb _sb
-        _wb=$(to_bytes "$WINDOW")
-        if (( _wb <= 0 )); then
-            warn "手动 TCP 窗口 '${WINDOW}' 格式无法识别 (示例 16M / 64M / 256K), 忽略并改用自动计算"
-            WINDOW=""
-        else
-            _sb=$(clamp_window_bytes "$_wb" 0)
-            if [[ "$_sb" == "0" ]]; then
-                IPERF3_WINDOW=""
-                warn "手动窗口 ${C_BOLD}${WINDOW}${C_RESET} 超过当前内核缓冲上限, 且系统缓冲仍是默认小值; 已改用内核自动窗口 (建议先 ${C_CYAN}${SCRIPT_NAME} tune${C_RESET} 调大 wmem_max/rmem_max); ${_pin_tail}"
-                return 0
-            fi
-            IPERF3_WINDOW=$(to_human_mib "$_sb")
-            if (( _sb < _wb )); then
-                warn "手动窗口 ${WINDOW} 超过当前内核缓冲上限, 已自动夹到 ${C_BOLD}${IPERF3_WINDOW}${C_RESET} (避免 iperf3 -w 设置失败); ${_pin_tail}"
-            else
-                log "TCP 窗口: 手动 ${C_BOLD}${IPERF3_WINDOW}${C_RESET}; ${_pin_tail}"
-            fi
-            return 0
-        fi
-    fi
-
-    local rtt loss nic_speed bw
-    IFS='|' read -r rtt loss <<<"$(measure_rtt "$SERVER")"
-    if [[ "$BANDWIDTH" =~ ^[0-9]+$ && $BANDWIDTH -gt 0 ]]; then
-        bw=$BANDWIDTH
-    else
-        nic_speed=0
-        [[ -r "/sys/class/net/$iface/speed" ]] && nic_speed=$(cat "/sys/class/net/$iface/speed" 2>/dev/null || echo 0)
-        [[ "$nic_speed" =~ ^[0-9]+$ ]] || nic_speed=0
-        bw=$nic_speed
-    fi
-
-    if num_gt "$rtt" 0 && num_gt "$bw" 0; then
-        IPERF3_WINDOW=$(calc_window_human "$bw" "$rtt")
-        if [[ -n "$IPERF3_WINDOW" ]]; then
-            log "自动 TCP 窗口: RTT=${rtt}ms × ${bw}Mbit → ${C_BOLD}${IPERF3_WINDOW}${C_RESET} (${WINDOW_MULT}×BDP, 上限 ${WINDOW_MAX}); ${_pin_tail}"
-        else
-            warn "当前系统缓冲仍是默认小值, 不固定 -w 改用内核自动扩张 (更稳, 想要更大窗口请先 ${C_CYAN}${SCRIPT_NAME} tune${C_RESET}); ${_pin_tail}"
-        fi
-    else
-        IPERF3_WINDOW=""
-        warn "无法测得 RTT(${rtt:-?}) 或链路速率(${bw:-?}), 使用内核自动窗口 (可用 --window/--bandwidth 指定); 本机核 ${PIN_CPU}${REMOTE_PIN_CPU:+  远端核 ${REMOTE_PIN_CPU}}"
-    fi
-    return 0
-}
-
-# ---------------------------------------------------------------------------
-# v2.5.0: 方向感知 (发送端) + 单流自动寻优
-# ---------------------------------------------------------------------------
-# -R(reverse) 时发送端是 server(远端); forward 时发送端是本机 client。
-# 拥塞算法 / 发送缓冲 / 零拷贝 这些"发送侧"参数, 必须作用在发送端才有效。
 sender_is_remote() { [[ "$DIRECTION" == "reverse" && -n "$SSH_HOST" ]]; }
 
 sender_label() {
     if [[ "$DIRECTION" == "reverse" ]]; then
         if [[ -n "$SSH_HOST" ]]; then echo "远端 server ${SSH_HOST} (-R 下 server 是发送端)"
-        else echo "远端 server (未提供 --ssh-host, 无法在发送端调参)"; fi
+        else echo "远端 server (仅测试连接可请求 -C)"; fi
     else
         echo "本机 client (forward 下本机是发送端)"
     fi
-}
-
-# 发送端可用的拥塞算法列表
-sender_available_congestion() {
-    if sender_is_remote; then
-        remote_run "sysctl -n net.ipv4.tcp_available_congestion_control" || echo "bbr cubic"
-    else
-        sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || echo "bbr cubic"
-    fi
-}
-
-# 发送端当前拥塞算法
-sender_current_congestion() {
-    if sender_is_remote; then
-        remote_run "sysctl -n net.ipv4.tcp_congestion_control" || echo "$CONGESTION"
-    else
-        sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "$CONGESTION"
-    fi
-}
-
-# 在发送端设置拥塞算法 (必要时先 modprobe), 读回校验是否真正生效。
-# v2.9.0: 未生效则 return 1 (扫描据此跳过, 避免"看似切换实则没切"导致结果失真)。
-set_sender_congestion() {
-    local cc="$1"
-    if [[ $DRY_RUN -eq 1 ]]; then
-        log "[dry-run] 将在发送端($(sender_label))设置拥塞算法: ${cc}"
-        return 0
-    fi
-    if sender_is_remote; then
-        if remote_run "modprobe tcp_${cc} 2>/dev/null; sysctl -w net.ipv4.tcp_congestion_control=${cc} >/dev/null 2>&1; [ \"\$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)\" = \"${cc}\" ]"; then
-            return 0
-        fi
-        warn "远端设置拥塞算法 ${cc} 失败或未生效 (SSH 不可达 / 权限不足 / 模块不可用)"
-        return 1
-    else
-        modprobe "tcp_${cc}" >/dev/null 2>&1 || true
-        sysctl -w "net.ipv4.tcp_congestion_control=${cc}" >/dev/null 2>&1 || true
-        if [[ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" == "$cc" ]]; then
-            return 0
-        fi
-        warn "本机设置拥塞算法 ${cc} 失败或未生效 (模块未加载 / 内核不支持)"
-        return 1
-    fi
-}
-
-# 候选拥塞算法 (默认 bbr/cubic/bbr2 中发送端可用者)
-congestion_candidates() {
-    if [[ -n "$CONGESTION_LIST" ]]; then echo "${CONGESTION_LIST//,/ }"; return; fi
-    local avail c out=()
-    avail=$(sender_available_congestion)
-    for c in bbr cubic bbr2; do
-        echo " $avail " | grep -qw "$c" && out+=("$c")
-    done
-    [[ ${#out[@]} -eq 0 ]] && out=("$CONGESTION")
-    echo "${out[*]}"
-}
-
-# 由 BDP 生成窗口候选 (单位 M), 以 1.0/1.5/2.0/2.5/3.0×BDP 为锚, 去重。
-# v2.8.0: 每个候选都按 min(WINDOW_MAX, 内核缓冲上限) 夹取, 不再生成跑不起来的超大候选。
-window_candidates() {
-    local cap_abs cap_kern
-    cap_abs=$(to_bytes "$WINDOW_MAX"); (( cap_abs > 0 )) || cap_abs=$((96*1048576))
-    cap_kern=$(kernel_buf_cap)
-
-    # 自定义列表: 同样校验+夹取+去重
-    if [[ -n "$WINDOW_LIST" ]]; then
-        local _out=() _w _wb _sb _h _seen=" "
-        for _w in ${WINDOW_LIST//,/ }; do
-            _wb=$(to_bytes "$_w"); (( _wb <= 0 )) && continue
-            _sb=$(clamp_window_bytes "$_wb" 0); [[ "$_sb" == "0" ]] && continue
-            _h=$(to_human_mib "$_sb")
-            case "$_seen" in *" $_h "*) ;; *) _out+=("$_h"); _seen="$_seen$_h ";; esac
-        done
-        (( ${#_out[@]} > 0 )) && { echo "${_out[*]}"; return; }
-        # 列表被全部夹没(系统缓冲过小)时, 落到下面的默认逻辑
-    fi
-
-    local iface rtt loss bw nic_speed
-    iface=$(detect_primary_iface) || iface=""
-    IFS='|' read -r rtt loss <<<"$(measure_rtt "$SERVER")"
-    if [[ "$BANDWIDTH" =~ ^[0-9]+$ && $BANDWIDTH -gt 0 ]]; then bw=$BANDWIDTH
-    else
-        nic_speed=0
-        [[ -r "/sys/class/net/$iface/speed" ]] && nic_speed=$(cat "/sys/class/net/$iface/speed" 2>/dev/null || echo 0)
-        [[ "$nic_speed" =~ ^[0-9]+$ ]] || nic_speed=0
-        bw=$nic_speed
-    fi
-
-    # 无法测速时给一组固定候选, 同样按上限夹取
-    if ! num_gt "$rtt" 0 || ! num_gt "$bw" 0; then
-        awk -v ca="$cap_abs" -v ck="$cap_kern" 'BEGIN{
-            split("32 64 96 128 192 256", g, " ");
-            for(i=1;i<=6;i++){
-                want=g[i]*1048576;
-                if(want>ca)want=ca; if(ck>0 && want>ck)want=ck;
-                if(want<262144)want=262144;
-                m=int(want/1048576+0.5); if(m<1)m=1;
-                if(!(m in seen)){seen[m]=1; printf "%dM ", m}
-            }
-        }'
-        return
-    fi
-
-    awk -v b="$bw" -v r="$rtt" -v ca="$cap_abs" -v ck="$cap_kern" 'BEGIN{
-        bdp=(b*1000000/8)*(r/1000);
-        split("0.5 1.0 1.5 2.0 3.0", f, " ");
-        for(i=1;i<=5;i++){
-            want=bdp*f[i];
-            if(want>ca)want=ca; if(ck>0 && want>ck)want=ck;
-            if(want<262144)want=262144;
-            m=int(want/1048576 + 0.5); if(m<1)m=1;
-            if(!(m in seen)){seen[m]=1; printf "%dM ", m}
-        }
-    }'
 }
 
 # 展开 cpulist "0-3,8,10-11" 为单个核
@@ -1175,16 +711,18 @@ _expand_cpulist() {
     done
 }
 
-# CPU 候选 (网卡 NUMA node 上的核, 最多取前 4 个)
+# 在当前进程允许的核中优先选择网卡所在 NUMA 节点，避免容器 CPU 编号偏移。
 cpu_candidates() {
-    local iface="$1" node cpulist
-    node=$(cat "/sys/class/net/$iface/device/numa_node" 2>/dev/null || echo -1)
-    if [[ "$node" =~ ^[0-9]+$ ]] && [[ -r "/sys/devices/system/node/node$node/cpulist" ]]; then
-        cpulist=$(cat "/sys/devices/system/node/node$node/cpulist")
-    else
-        cpulist="0-$(( $(nproc) - 1 ))"
+    local node spec allowed
+    allowed=$(awk '/^Cpus_allowed_list:/ {print $2}' /proc/self/status)
+    [[ -n "$allowed" ]] || allowed="0-$(( $(nproc) - 1 ))"
+    node=$(cat "/sys/class/net/$1/device/numa_node" 2>/dev/null || echo -1)
+    spec=""
+    if [[ "$node" =~ ^[0-9]+$ && -r "/sys/devices/system/node/node$node/cpulist" ]]; then
+        spec=$(cat "/sys/devices/system/node/node$node/cpulist")
     fi
-    _expand_cpulist "$cpulist" | awk 'NF' | sort -nu | head -4 | tr '\n' ' '
+    awk 'NR==FNR {ok[$1]=1; next} ok[$1] && !seen[$1]++ && ++n<=4 {printf "%s ",$1}' \
+        <(_expand_cpulist "$allowed") <(_expand_cpulist "$spec"; _expand_cpulist "$allowed")
 }
 
 # 远端(server) CPU 候选: 经 SSH 读 server 默认路由网卡的 NUMA cpulist, 取前 4 个
@@ -1196,7 +734,7 @@ remote_cpu_candidates() {
     rif=$(remote_run "ip -o -4 route show default" \
         | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}') || rif=""
     rnproc=$(remote_run "nproc" | tr -dc '0-9') || rnproc=""
-    if [[ -n "$rif" ]]; then
+    if [[ "$rif" =~ ^[[:alnum:]_.:-]+$ ]]; then
         rnode=$(remote_run "cat /sys/class/net/$rif/device/numa_node" | tr -dc '0-9-') || rnode=""
         if [[ "$rnode" =~ ^[0-9]+$ ]]; then
             rlist=$(remote_run "cat /sys/devices/system/node/node$rnode/cpulist") || rlist=""
@@ -1205,261 +743,8 @@ remote_cpu_candidates() {
     if [[ -z "$rlist" ]]; then
         if [[ "$rnproc" =~ ^[0-9]+$ && $rnproc -gt 0 ]]; then rlist="0-$((rnproc-1))"; else rlist="0-3"; fi
     fi
-    _expand_cpulist "$rlist" | awk 'NF' | sort -nu | head -4 | tr '\n' ' '
-}
-
-# 零拷贝(-Z) 发送端严格报告: 说明实际作用在哪一端, 并在 reverse 下核实 server 端 iperf3
-report_zerocopy() {
-    if [[ $ZEROCOPY -ne 1 ]]; then log "零拷贝(-Z): ${C_BOLD}关闭${C_RESET} (--no-zerocopy)"; return; fi
-    if [[ "$DIRECTION" == "reverse" ]]; then
-        log "零拷贝(-Z): 发送端=${C_BOLD}server${C_RESET}; -Z 作为 iperf3 协商参数下发到 server, 由 server 用 sendfile 发流"
-        if [[ -n "$SSH_HOST" ]]; then
-            local rv
-            rv=$(remote_run "iperf3 --version 2>/dev/null | head -1") || rv=""
-            if [[ -n "$rv" ]]; then
-                log "  server iperf3: ${rv} (需 ≥3.x 才支持 zerocopy 协商)"
-            else
-                warn "  无法读取 server 端 iperf3 版本 (SSH 不可达?), 请自行确认其支持 zerocopy"
-            fi
-        else
-            warn "  未提供 --ssh-host: 无法核实 server 端 iperf3 是否真正使用 zerocopy 发送"
-        fi
-    else
-        log "零拷贝(-Z): 发送端=${C_BOLD}本机 client${C_RESET}, 直接生效"
-    fi
-}
-
-# 跑一次单流并打分, 输出 "score|bw|rr|rt" (失败为 -1)
-_single_run_scored() {
-    local j ok
-    j=$(bench_streams "$SERVER" "$PORT" 1 "$SCAN_TIME" "$SCAN_REPEATS")
-    ok=$(jq -r '.ok' <<<"$j")
-    if [[ "$ok" != "true" ]]; then echo "-1|0|0|0"; return; fi
-    jq -r '"\(.score)|\(.bandwidth_mbps)|\(.retrans_rate_pct)|\(.retransmits)"' <<<"$j"
-}
-
-# 扫本机 client 核, 设 PIN_CPU 为最优, 回显最优核
-_scan_local_cpu() {
-    local iface="$1" cands best=-1 bestc="$PIN_CPU" c score bw rr rt
-    cands=$(cpu_candidates "$iface")
-    log "  候选本机核: $cands"
-    for c in $cands; do
-        PIN_CPU="$c"
-        IFS='|' read -r score bw rr rt <<<"$(_single_run_scored)"
-        printf '    本机 CPU %s%-3s%s : %s%.2f Mbps%s  重传率 %s%%  评分 %s%.2f%s\n' \
-            "${C_CYAN}" "$c" "${C_RESET}" "${C_CYAN}" "$bw" "${C_RESET}" "$rr" "${C_GREEN}" "$score" "${C_RESET}" >&2
-        if num_gt "$score" "$best"; then best=$score; bestc=$c; fi
-    done
-    PIN_CPU="$bestc"; echo "$bestc"
-}
-
-# 扫远端 server 核 (经 -A n/m 下发), 设 REMOTE_PIN_CPU 为最优, 回显最优核
-_scan_remote_cpu() {
-    local cands best=-1 bestc="$REMOTE_PIN_CPU" c score bw rr rt
-    cands=$(remote_cpu_candidates)
-    if [[ -z "$cands" ]]; then
-        warn "  无法枚举远端 CPU 核 (需 --ssh-host 且可读 /sys), 跳过远端核扫描; 可用 --cpu-remote 手动指定"
-        echo "$bestc"; return
-    fi
-    log "  候选远端核: $cands"
-    for c in $cands; do
-        REMOTE_PIN_CPU="$c"
-        IFS='|' read -r score bw rr rt <<<"$(_single_run_scored)"
-        printf '    远端 CPU %s%-3s%s : %s%.2f Mbps%s  重传率 %s%%  评分 %s%.2f%s\n' \
-            "${C_CYAN}" "$c" "${C_RESET}" "${C_CYAN}" "$bw" "${C_RESET}" "$rr" "${C_GREEN}" "$score" "${C_RESET}" >&2
-        if num_gt "$score" "$best"; then best=$score; bestc=$c; fi
-    done
-    REMOTE_PIN_CPU="$bestc"; echo "$bestc"
-}
-
-# 单流自动寻优: 贪心顺序 拥塞算法 → 窗口 → CPU, 每步定下最优再进入下一步
-single_stream_optimize() {
-    local iface; iface=$(detect_primary_iface) || iface=""
-    log "${C_BOLD}========== 单流自动寻优 ==========${C_RESET}"
-    log "方向: $DIRECTION  发送端: ${C_BOLD}$(sender_label)${C_RESET}"
-    log "扫描档每点 ${SCAN_TIME}s × ${SCAN_REPEATS} 次 (正式确认用 ${DURATION}s × ${REPEATS} 次)"
-
-    local best_cc best_win best_cpu
-    best_cc=$(sender_current_congestion)
-    best_win="$IPERF3_WINDOW"
-    best_cpu="$PIN_CPU"
-
-    local score bw rr rt
-
-    # ---- 步骤 1: 拥塞算法 (发送端) ----
-    if [[ $SCAN_CONGESTION -eq 1 || $SCAN_ALL -eq 1 ]]; then
-        if [[ "$DIRECTION" == "reverse" && -z "$SSH_HOST" ]]; then
-            warn "reverse 模式下发送端是 server, 但未提供 --ssh-host, 无法在发送端切换拥塞算法, 跳过拥塞扫描"
-        else
-            log "${C_BOLD}── 扫描拥塞算法 (作用在发送端) ──${C_RESET}"
-            local cands cbest_score=-1 cc
-            cands=$(congestion_candidates)
-            for cc in $cands; do
-                if ! set_sender_congestion "$cc"; then
-                    warn "  发送端无法切到 $cc, 跳过"; continue
-                fi
-                sleep 1
-                IFS='|' read -r score bw rr rt <<<"$(_single_run_scored)"
-                printf '  %s%-6s%s : %s%.2f Mbps%s  重传率 %s%%  评分 %s%.2f%s\n' \
-                    "${C_CYAN}" "$cc" "${C_RESET}" "${C_CYAN}" "$bw" "${C_RESET}" "$rr" "${C_GREEN}" "$score" "${C_RESET}" >&2
-                if num_gt "$score" "$cbest_score"; then cbest_score=$score; best_cc=$cc; fi
-            done
-            ok "  最优拥塞算法: ${C_BOLD}${best_cc}${C_RESET}"
-        fi
-    fi
-    # v2.9.0: 应用选定拥塞算法并记录"实际生效"值 (可能因模块缺失等没切成功)
-    local cc_effective
-    if set_sender_congestion "$best_cc"; then
-        cc_effective="$best_cc"
-    else
-        cc_effective=$(sender_current_congestion)
-        warn "无法切到最优拥塞算法 ${best_cc}, 实际生效: ${C_BOLD}${cc_effective}${C_RESET}"
-    fi
-
-    # ---- 步骤 2: 窗口 ----
-    if [[ $SCAN_WINDOW -eq 1 || $SCAN_ALL -eq 1 ]]; then
-        log "${C_BOLD}── 扫描 TCP 窗口 (cc=${best_cc}) ──${C_RESET}"
-        local wcands wbest_score=-1 w
-        wcands=$(window_candidates)
-        log "  候选窗口: $wcands"
-        for w in $wcands; do
-            IPERF3_WINDOW="$w"
-            IFS='|' read -r score bw rr rt <<<"$(_single_run_scored)"
-            printf '  %s%-6s%s : %s%.2f Mbps%s  重传率 %s%%  评分 %s%.2f%s\n' \
-                "${C_CYAN}" "$w" "${C_RESET}" "${C_CYAN}" "$bw" "${C_RESET}" "$rr" "${C_GREEN}" "$score" "${C_RESET}" >&2
-            if num_gt "$score" "$wbest_score"; then wbest_score=$score; best_win=$w; fi
-        done
-        ok "  最优窗口: ${C_BOLD}${best_win}${C_RESET}"
-    fi
-    IPERF3_WINDOW="$best_win"
-
-    # ---- 步骤 3: CPU 核 (两端都调, 发送端优先) ----
-    if [[ $SCAN_CPU -eq 1 || $SCAN_ALL -eq 1 ]]; then
-        log "${C_BOLD}── 扫描 CPU 核 (两端, 发送端优先; cc=${best_cc} win=${best_win:-auto}) ──${C_RESET}"
-        if sender_is_remote; then
-            log "  发送端=远端 server → 先扫远端发送核 (经 -A n/m 下发)"
-            _scan_remote_cpu >/dev/null
-            log "  再扫本机接收核"
-            _scan_local_cpu "$iface" >/dev/null
-        else
-            log "  发送端=本机 → 先扫本机发送核"
-            _scan_local_cpu "$iface" >/dev/null
-            if [[ -n "$SSH_HOST" ]]; then
-                log "  再扫远端接收核 (经 -A n/m 下发)"
-                _scan_remote_cpu >/dev/null
-            else
-                log "  未提供 --ssh-host, 跳过远端接收核扫描"
-            fi
-        fi
-        best_cpu="$PIN_CPU"
-        ok "  最优 CPU: 本机=${C_BOLD}${PIN_CPU}${C_RESET}${REMOTE_PIN_CPU:+  远端=${C_BOLD}${REMOTE_PIN_CPU}${C_RESET}}"
-    fi
-    best_cpu="$PIN_CPU"
-
-    # ---- 最优组合正式确认 (用完整 DURATION/REPEATS) ----
-    log "${C_BOLD}── 最优组合正式确认 ──${C_RESET}"
-    # v2.9.0: 正式确认前再次确保拥塞算法生效, 刷新 effective 值
-    if set_sender_congestion "$best_cc"; then cc_effective="$best_cc"; else cc_effective=$(sender_current_congestion); fi
-    log "  cc=${C_BOLD}${best_cc}${C_RESET}(实际生效 ${cc_effective})  window=${C_BOLD}${best_win:-auto}${C_RESET}  本机核=${C_BOLD}${best_cpu}${C_RESET}${REMOTE_PIN_CPU:+  远端核=${C_BOLD}${REMOTE_PIN_CPU}${C_RESET}}  zerocopy=$([[ $ZEROCOPY -eq 1 ]] && echo on || echo off)"
-    CONGESTION="$cc_effective"
-    local final; final=$(bench_streams "$SERVER" "$PORT" 1 "$DURATION" "$REPEATS")
-
-    # 组装 state (与 analyze_link / status 兼容: single=best=final, streams=1)
-    jq -n \
-        --arg ts "$(date -Iseconds)" \
-        --arg server "$SERVER" --argjson port "$PORT" \
-        --arg dir "$DIRECTION" --arg profile "$PROFILE" \
-        --arg cc "$best_cc" --arg cceff "$cc_effective" --arg win "${best_win:-auto}" \
-        --arg cpu "$best_cpu" --arg rcpu "${REMOTE_PIN_CPU:-}" \
-        --arg sender "$(sender_label)" \
-        --argjson final "$final" \
-        '{
-            timestamp: $ts, server: $server, port: $port,
-            direction: $dir, profile: $profile, mode: "single-scan",
-            sender: $sender,
-            best_congestion: $cc, effective_congestion: $cceff, best_window: $win,
-            best_cpu_local: $cpu, best_cpu_remote: $rcpu,
-            single: $final, best: $final,
-            all: [$final]
-        }'
-}
-
-# v3.0.0: 目标利用率反馈调度器。
-# 先用单流扫描榨干参数; 未达到 NIC 目标时自动进入多流寻优。
-adaptive_scan_optimize() {
-    local iface nic_speed=0 target_bw=0 single multi multi_rc state
-    iface=$(detect_primary_iface) || iface=""
-    if [[ -n "$iface" && -r "/sys/class/net/$iface/speed" ]]; then
-        nic_speed=$(cat "/sys/class/net/$iface/speed" 2>/dev/null || echo 0)
-        [[ "$nic_speed" =~ ^-?[0-9]+$ ]] || nic_speed=0
-        if (( nic_speed < 0 )); then nic_speed=0; fi
-    fi
-    if (( nic_speed > 0 )); then
-        target_bw=$(awk -v n="$nic_speed" -v u="$TARGET_UTILIZATION" 'BEGIN {printf "%.3f", n*u/100}')
-        ADAPTIVE_TARGET_BW="$target_bw"
-        log "闭环目标: NIC ${nic_speed} Mbps × ${TARGET_UTILIZATION}% = ${target_bw} Mbps"
-    else
-        ADAPTIVE_TARGET_BW=0
-        warn "无法读取 NIC 标称速率, 不伪造利用率目标; 将继续多流寻优并以评分选择最佳"
-    fi
-
-    single=$(single_stream_optimize)
-    if [[ "$(jq -r '.best.ok // false' <<<"$single" 2>/dev/null)" != "true" ]]; then
-        echo "$single"
-        return 1
-    fi
-    local single_bw; single_bw=$(jq -r '.best.bandwidth_mbps // 0' <<<"$single")
-    if [[ $SCAN_REQUESTED -eq 0 && $SINGLE_ONLY -eq 1 ]]; then
-        ADAPTIVE_STOP_REASON="single-only"
-        state=$(jq --argjson nic "$nic_speed" --argjson target "$target_bw" \
-                   --arg stop "$ADAPTIVE_STOP_REASON" \
-                   '. + {optimization: {strategy:"single", nic_speed_mbps:$nic, target_mbps:$target, stop_reason:$stop}}' <<<"$single")
-        echo "$state"
-        return 0
-    fi
-    if (( target_bw > 0 )) && num_ge "$single_bw" "$target_bw"; then
-        ADAPTIVE_STOP_REASON="single-stream-target-reached"
-        log "单流已达到 NIC 目标 (${single_bw} >= ${target_bw} Mbps), 停止继续加流"
-        state=$(jq --argjson nic "$nic_speed" --argjson target "$target_bw" \
-                   --arg stop "$ADAPTIVE_STOP_REASON" \
-                   '. + {optimization: {strategy:"adaptive", nic_speed_mbps:$nic, target_mbps:$target, stop_reason:$stop}}' <<<"$single")
-        echo "$state"
-        return 0
-    fi
-
-    # 单流扫描在命令替换子 shell 中执行, 显式恢复选出的测试参数。
-    CONGESTION=$(jq -r '.effective_congestion // .best_congestion // "cubic"' <<<"$single")
-    IPERF3_WINDOW=$(jq -r '.best_window // ""' <<<"$single")
-    PIN_CPU=$(jq -r '.best_cpu_local // ""' <<<"$single")
-    REMOTE_PIN_CPU=$(jq -r '.best_cpu_remote // ""' <<<"$single")
-    [[ "$IPERF3_WINDOW" == "auto" ]] && IPERF3_WINDOW=""
-    SINGLE_ONLY=0
-    log "单流 ${single_bw} Mbps 未达到目标, 自动进入多流寻优"
-    multi_rc=0
-    multi=$(find_optimal_parallel "$SERVER" "$PORT" "$DURATION" "$REPEATS" "$MAX_PARALLEL" "$target_bw" 2) || multi_rc=$?
-    [[ -n "$multi" ]] || multi='{"all":[],"best":null}'
-    if [[ "$multi_rc" -ne 0 && "$(jq -r '.best != null' <<<"$multi" 2>/dev/null)" != "true" ]]; then
-        ADAPTIVE_STOP_REASON="multi-stream-no-success"
-        state=$(jq --argjson nic "$nic_speed" --argjson target "$target_bw" \
-                   --arg stop "$ADAPTIVE_STOP_REASON" --argjson m "$multi" \
-                   '. + {all: ((.all // []) + ($m.all // [])), optimization: {strategy:"adaptive", nic_speed_mbps:$nic, target_mbps:$target, stop_reason:$stop}}' <<<"$single")
-        echo "$state"
-        return "$multi_rc"
-    fi
-    local best
-    best=$(jq -n --argjson s "$single" --argjson m "$multi" \
-              '[$s.best,$m.best] | map(select(.ok == true)) | sort_by(-.score) | .[0]')
-    local multi_bw; multi_bw=$(jq -r '.best.bandwidth_mbps // 0' <<<"$multi")
-    if (( target_bw > 0 )) && num_ge "$multi_bw" "$target_bw"; then
-        ADAPTIVE_STOP_REASON="multi-stream-target-reached"
-    else
-        ADAPTIVE_STOP_REASON="parallel-search-exhausted"
-    fi
-    state=$(jq --argjson nic "$nic_speed" --argjson target "$target_bw" \
-               --arg stop "$ADAPTIVE_STOP_REASON" --argjson m "$multi" --argjson b "$best" \
-               '. + {all: ((.all // []) + ($m.all // [])), best:$b, optimization: {strategy:"adaptive", nic_speed_mbps:$nic, target_mbps:$target, stop_reason:$stop}}' <<<"$single")
-    echo "$state"
-    return 0
+    [[ "$rlist" =~ ^[0-9,-]+$ ]] || return 0
+    _expand_cpulist "$rlist" | sort -nu | awk 'NF && NR<=4 {printf "%s ", $1}' 
 }
 
 detect_cpu() {
@@ -1468,13 +753,15 @@ detect_cpu() {
     local cpu_cores; cpu_cores=$(nproc)
 
     local s1 s2
-    s1=$(awk '$1=="softirq"{sum=0; for(i=2;i<=NF;i++) sum+=$i; print sum}' /proc/stat)
+    s1=$(awk '$1=="softirq"{sum=0; for(i=2;i<=NF;i++) sum+=$i; printf "%.0f", sum}' /proc/stat)
     sleep 1
-    s2=$(awk '$1=="softirq"{sum=0; for(i=2;i<=NF;i++) sum+=$i; print sum}' /proc/stat)
+    s2=$(awk '$1=="softirq"{sum=0; for(i=2;i<=NF;i++) sum+=$i; printf "%.0f", sum}' /proc/stat)
     local softirq_rate=$((s2 - s1))
 
-    local irq_queues
-    irq_queues=$(grep -E "${iface}(-|\$)" /proc/interrupts 2>/dev/null | wc -l) || true
+    local irq_queues=0
+    if [[ -n "$iface" ]]; then
+        irq_queues=$(grep -Fc -- "$iface" /proc/interrupts 2>/dev/null) || irq_queues=0
+    fi
 
     local cpu_usage="0"
     if command -v mpstat >/dev/null 2>&1; then
@@ -1490,7 +777,7 @@ detect_cpu() {
     done
 
     local bottleneck="none" severity=0 recommend=""
-    if [[ $irq_queues -lt $cpu_cores ]] && [[ $cpu_cores -gt 2 ]] && [[ $rps_enabled -eq 0 ]]; then
+    if [[ $irq_queues -gt 0 && $irq_queues -lt $cpu_cores ]] && [[ $cpu_cores -gt 2 ]] && [[ $rps_enabled -eq 0 ]]; then
         bottleneck="cpu_interrupt_imbalance"; severity=2
         recommend="网卡中断队列 ($irq_queues) < CPU 核心 ($cpu_cores) 且 RPS 未启用"
     fi
@@ -1506,7 +793,7 @@ detect_cpu() {
     jq -n \
         --arg b "$bottleneck" --argjson s "$severity" --arg r "$recommend" \
         --argjson cores "$cpu_cores" --argjson irq "$irq_queues" \
-        --argjson sir "$softirq_rate" --arg cpu "$cpu_usage" \
+        --argjson sir "$softirq_rate" --arg cpu "${cpu_usage:-0}" \
         --argjson rps "$rps_enabled" \
         '{
             bottleneck: $b, severity: $s, recommend: $r,
@@ -1555,10 +842,10 @@ _ethtool_ring() {
         /^Current hardware settings:/ { in_max=0; in_cur=1; next }
         {
             if ((sec=="max" && in_max) || (sec=="cur" && in_cur)) {
-                if ($1 == fld":") { print $2; exit }
+                if ($1 == fld":" && $2 ~ /^[0-9]+$/) { print $2; exit }
             }
         }
-    '
+    ' || true
 }
 
 detect_nic() {
@@ -1566,15 +853,16 @@ detect_nic() {
     local iface; iface=$(detect_primary_iface) || iface=""
     local nic_speed="0"
     if [[ -r /sys/class/net/"$iface"/speed ]]; then
-        nic_speed=$(cat /sys/class/net/"$iface"/speed 2>/dev/null)
-        [[ "$nic_speed" =~ ^-?[0-9]+$ ]] || nic_speed=0
+        nic_speed=$(cat /sys/class/net/"$iface"/speed 2>/dev/null || echo 0)
+        [[ "$nic_speed" =~ ^[0-9]+$ ]] || nic_speed=0
     fi
 
-    local gro tso lro gso
-    gro=$(ethtool -k "$iface" 2>/dev/null | awk '/^generic-receive-offload:/ {print $2; exit}')
-    tso=$(ethtool -k "$iface" 2>/dev/null | awk '/^tcp-segmentation-offload:/ {print $2; exit}')
-    lro=$(ethtool -k "$iface" 2>/dev/null | awk '/^large-receive-offload:/ {print $2; exit}')
-    gso=$(ethtool -k "$iface" 2>/dev/null | awk '/^generic-segmentation-offload:/ {print $2; exit}')
+    local gro tso lro gso features
+    features=$(ethtool -k "$iface" 2>/dev/null || true)
+    gro=$(printf '%s\n' "$features" | awk '/^generic-receive-offload:/ {print $2; exit}')
+    tso=$(printf '%s\n' "$features" | awk '/^tcp-segmentation-offload:/ {print $2; exit}')
+    lro=$(printf '%s\n' "$features" | awk '/^large-receive-offload:/ {print $2; exit}')
+    gso=$(printf '%s\n' "$features" | awk '/^generic-segmentation-offload:/ {print $2; exit}')
 
     local rx_cur tx_cur rx_max tx_max
     rx_cur=$(_ethtool_ring "$iface" cur RX)
@@ -1582,7 +870,7 @@ detect_nic() {
     rx_max=$(_ethtool_ring "$iface" max RX)
     tx_max=$(_ethtool_ring "$iface" max TX)
 
-    local mtu="1500"
+    local mtu="null"
     [[ -r /sys/class/net/"$iface"/mtu ]] && mtu=$(cat /sys/class/net/"$iface"/mtu)
 
     local bottleneck="none" severity=0 recommend=""
@@ -1629,6 +917,7 @@ detect_all() {
             | "\(.sev) \(.name)"
         ')
 
+    [[ "$max_sev" != "0" ]] || primary=none
     jq -n \
         --arg ts "$(date -Iseconds)" \
         --arg primary "$primary" --argjson max_sev "$max_sev" \
@@ -1675,7 +964,7 @@ measure_rtt() {
     local target="$1"
     command -v ping >/dev/null 2>&1 || { echo "0|0"; return 0; }
     local pong
-    pong=$(ping -c 10 -i 0.2 -W 2 "$target" 2>&1) || true
+    pong=$(LC_ALL=C ping -c 10 -i 0.2 -W 2 "$target" 2>&1) || true
 
     # v2.9.3: 这些管道含 grep, 不通时 grep 无匹配返回 1; set -o pipefail 下裸赋值会触发
     # errexit 让整个脚本崩 (用户实测的 measure_rtt 崩栈根因)。一律 || true 兜底。
@@ -1689,124 +978,83 @@ measure_rtt() {
     return 0
 }
 
-analyze_link() {
-    local state_json="$1"
-    local nic_speed="${2:-0}"
-    local rtt="${3:-0}"
-    local loss="${4:-0}"
-
-    local s_bw best_s best_bw best_rr multi_tested
-    s_bw=$(jq -r '.single.bandwidth_mbps' <<<"$state_json")
-    best_s=$(jq -r '.best.streams' <<<"$state_json")
-    best_bw=$(jq -r '.best.bandwidth_mbps' <<<"$state_json")
-    best_rr=$(jq -r '.best.retrans_rate_pct' <<<"$state_json")
-    # v2.9.5: 是否真的测过多流 (.all 里出现过 >1 的并发数); 单流寻优(--scan)只测 1 流
-    multi_tested=$(jq -r '([.all[]?.streams] | map(select(.>1)) | length) > 0' <<<"$state_json" 2>/dev/null) || multi_tested=false
-
-    echo "" >&2
-    log "${C_BOLD}========== 链路分析 ==========${C_RESET}"
-
-    local link_type
-    if num_le "$rtt" 1;    then link_type="本机/回环"
-    elif num_le "$rtt" 5;  then link_type="同机房 LAN"
-    elif num_le "$rtt" 50; then link_type="同城/同区域"
-    elif num_le "$rtt" 150;then link_type="跨地域"
-    else                        link_type="跨境/长距离"
-    fi
-
-    if num_gt "$rtt" 0; then
-        printf '  链路类型:     %s%s%s (RTT %s ms, ping 丢包 %s%%)\n' \
-            "${C_CYAN}" "$link_type" "${C_RESET}" "$rtt" "$loss" >&2
-    else
-        printf '  链路类型:     未知 (ping 不可用)\n' >&2
-    fi
-
-    if num_gt "$nic_speed" 0; then
-        local util
-        util=$(awk -v bw="$best_bw" -v nic="$nic_speed" 'BEGIN {printf "%.1f", bw/nic*100}')
-        printf '  带宽利用率:   %s%s%%%s (实测 %s Mbps / NIC 标称 %s Mbps)\n' \
-            "${C_GREEN}" "$util" "${C_RESET}" "$best_bw" "$nic_speed" >&2
-    fi
-
-    if [[ "$multi_tested" == "true" ]]; then
-        local mult_gain
-        mult_gain=$(awk -v s="$s_bw" -v b="$best_bw" 'BEGIN {
-            if (s+0==0) {print "?"; exit}
-            printf "%.1f%%", (b-s)/s*100
-        }')
-        printf '  多流提升:     %s (单流 %s → %s 流 %s Mbps)\n' \
-            "$mult_gain" "$s_bw" "$best_s" "$best_bw" >&2
-    fi
-    if [[ "$multi_tested" != "true" ]]; then
-        if [[ "$(jq -r '.optimization.strategy // ""' <<<"$state_json")" == "adaptive" ]]; then
-            log "  本次闭环在单流阶段已达到目标, 未继续增加并发"
-        else
-            printf '  多流提升:     %s未测%s (本次为单流模式 --single, 未跑 -P 2/4/8)\n' \
-                "${C_YELLOW}" "${C_RESET}" >&2
+# 仅向 Python 传递测速参数。SSH 密钥、密码和提权逻辑留在主脚本中。
+run_benchmark() {
+    local mode="${1:-run}" nic=0 rtt=0 loss iface cpus="" remote=""
+    [[ -r "$ENGINE" ]] || die "缺少测速模块 $ENGINE，请从同一压缩包完整安装"
+    if [[ "$mode" == run ]]; then
+        nic=$(detect_nic_speed_mbps)
+        iface=$(detect_primary_iface) || iface=""
+        IFS='|' read -r rtt loss <<<"$(measure_rtt "$SERVER")"
+        cpus=$(cpu_candidates "$iface")
+        if [[ -n "$SSH_HOST" && ( $SCAN_CPU -eq 1 || $SCAN_ALL -eq 1 || "$PROFILE" != peak ) ]]; then
+            prime_ssh_reachable
+            remote=$(remote_cpu_candidates) || remote=""
         fi
     fi
+    local -a args=(
+        --server "$SERVER" --port "$PORT" --direction "$DIRECTION" --profile "$PROFILE"
+        --state-dir "$STATE_DIR" --log-dir "$LOG_DIR" --duration "$DURATION" --repeats "$REPEATS"
+        --max-parallel "$MAX_PARALLEL" --bandwidth "$BANDWIDTH" --nic-speed "$nic" --mss "$MSS"
+        --rtt "$rtt" --scan-time "$SCAN_TIME" --scan-repeats "$SCAN_REPEATS"
+        --target-utilization "$TARGET_UTILIZATION" --single-target "$SINGLE_TARGET"
+        --min-stability "$MIN_STABILITY" --min-retention "$MIN_RETENTION"
+        --retrans-threshold "$RETRANS_THRESHOLD" --retrans-penalty "$RETRANS_PENALTY"
+        --cpu "$PIN_CPU" --remote-cpu "$REMOTE_PIN_CPU" --cpus "$cpus" --remote-cpus "$remote"
+        --window "$WINDOW" --window-max "$WINDOW_MAX" --window-list "$WINDOW_LIST"
+        --congestion-list "${CONGESTION_LIST:-bbr,cubic}" --baseline "$PEAK_BASELINE"
+    )
+    (( SCAN_CPU || SCAN_ALL )) && args+=(--scan-cpu)
+    (( SCAN_CONGESTION || SCAN_ALL )) && args+=(--scan-cc)
+    (( SCAN_WINDOW || SCAN_ALL )) && args+=(--scan-window)
+    (( ZEROCOPY )) || args+=(--no-zerocopy)
+    (( NO_PACING )) && args+=(--no-pacing)
+    (( JSON_OUT )) && args+=(--json)
+    (( VERBOSE )) && args+=(--verbose)
+    [[ "$mode" != run ]] && args+=("--$mode")
+    python3 -I "$ENGINE" "${args[@]}"
+}
 
-    local rt_grade rt_color rt_note
-    if num_le "$rtt" 5; then
-        if num_lt "$best_rr" 0.01;   then rt_grade="优秀"; rt_color="${C_GREEN}";  rt_note=""
-        elif num_lt "$best_rr" 0.1;  then rt_grade="正常"; rt_color="${C_GREEN}";  rt_note=""
-        elif num_lt "$best_rr" 1;    then rt_grade="偏高"; rt_color="${C_YELLOW}"; rt_note="LAN 链路通常 < 0.1%, 检查交换机/网线/双工"
-        else                              rt_grade="异常"; rt_color="${C_RED}";    rt_note="LAN 链路严重丢包, 物理层问题"
-        fi
-    elif num_le "$rtt" 50; then
-        if num_lt "$best_rr" 0.1;    then rt_grade="优秀"; rt_color="${C_GREEN}";  rt_note=""
-        elif num_lt "$best_rr" 1;    then rt_grade="正常"; rt_color="${C_GREEN}";  rt_note=""
-        elif num_lt "$best_rr" 3;    then rt_grade="偏高"; rt_color="${C_YELLOW}"; rt_note="可考虑 extreme profile 加大缓冲"
-        else                              rt_grade="异常"; rt_color="${C_RED}";    rt_note="检查中间链路质量 (mtr)"
-        fi
-    else
-        if num_lt "$best_rr" 1;      then rt_grade="优秀"; rt_color="${C_GREEN}";  rt_note="公网链路上很好的水平"
-        elif num_lt "$best_rr" 3;    then rt_grade="正常"; rt_color="${C_GREEN}";  rt_note="BBR 设计内, 不影响吞吐"
-        elif num_lt "$best_rr" 8;    then rt_grade="偏高"; rt_color="${C_YELLOW}"; rt_note="公网常见, 试 extreme profile"
-        else                              rt_grade="异常"; rt_color="${C_RED}";    rt_note="跨境严重拥塞, 换时段或换线路"
-        fi
+cmd_bench() {
+    local rc=0
+    run_benchmark || rc=$?
+    return "$rc"
+}
+
+# 针对 peak 档，保留内核 TCP 内存水位、已有队列和接收/发送缓冲初值。
+# 提高自动调节上限，不缩小管理员已有的上限。只使用本机已可用的拥塞算法。
+peak_sysctl() {
+    local avail current cc="$CONGESTION" kb max key values lo mid hi
+    avail=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)
+    current=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)
+    if [[ " $avail " != *" $cc "* ]]; then
+        warn "$cc 当前不可用，保留本机算法 ${current:-未知}"
+        cc="$current"
     fi
-    printf '  重传率评级:   %s%s%s (%s%%)\n' "${rt_color}" "$rt_grade" "${C_RESET}" "$best_rr" >&2
-    [[ -n "$rt_note" ]] && printf '                → %s\n' "$rt_note" >&2
-
-    echo "" >&2
-    log "${C_BOLD}结论与建议:${C_RESET}"
-
-    local nic_85
-    nic_85=$(awk -v n="$nic_speed" 'BEGIN {printf "%.0f", n*0.85}')
-
-    if num_gt "$nic_speed" 0 && num_ge "$best_bw" "$nic_85"; then
-        ok "  已接近 NIC 标称速率 (${best_bw}/${nic_speed} Mbps), 两端 sysctl 已不是瓶颈"
-    elif num_gt "$nic_speed" 2000 && num_gt "$best_bw" 800 && num_lt "$best_bw" 1100; then
-        warn "  NIC ${nic_speed} Mbps 但实测只 ~1 Gbps, ${C_BOLD}中间链路或 ISP 限速 1G${C_RESET}"
-        warn "  → 调 sysctl 无法突破, 排查中间路由: ${C_CYAN}mtr -rwc 50 ${SERVER:-target}${C_RESET}"
-    elif num_gt "$nic_speed" 0 && num_lt "$best_bw" "$(awk -v n="$nic_speed" 'BEGIN {printf "%.0f", n*0.5}')"; then
-        warn "  实测带宽不到 NIC 标称的 50%, 可能原因:"
-        warn "    1) BDP 不够: RTT=${rtt}ms × ${best_bw}Mbps 需要 $(awk -v r="$rtt" -v b="$best_bw" 'BEGIN{printf "%.0f", r*b/8*1024}') 字节缓冲"
-        warn "       → 试 extreme profile (1GB 缓冲)"
-        warn "    2) 中间链路拥塞 (mtr/traceroute 排查)"
-        warn "    3) 远端 server 的 CPU 或带宽瓶颈"
-    fi
-
-    if [[ "$multi_tested" != "true" && "$(jq -r '.optimization.strategy // ""' <<<"$state_json")" != "adaptive" ]]; then
-        log "  本次为单流模式, ${C_BOLD}未测多流${C_RESET}; 想验证多流是否更快, 可单独跑:"
-        log "    ${C_CYAN}for p in 1 2 4 8; do iperf3 -c ${SERVER:-<IP>} -p ${PORT:-5201} -R -t 30 -O 5 -P \$p; done${C_RESET}"
-    elif [[ "$multi_tested" == "true" && "$best_s" == "1" ]]; then
-        log "  寻优最优配置是 ${C_BOLD}单流${C_RESET} (已对比过多流), 说明单 TCP 连接已基本撑满链路"
-        if [[ "$(jq -r '.optimization.stop_reason // ""' <<<"$state_json")" == "single-stream-target-reached" ]]; then
-            log "  闭环判断: 单流已达到设定目标, 未继续增加并发"
-        else
-            log "  闭环判断: 已执行多流验证, 按评分/重传率选择最终配置"
+    kb=$(awk '/^MemAvailable:/ {print $2;exit}' /proc/meminfo)
+    max=$(( ${kb:-0} * 1024 / 16 ))
+    (( max > 134217728 )) && max=134217728
+    (( max < 4194304 )) && max=4194304
+    echo '# peak: TCP autotuning, existing interface qdiscs left intact'
+    echo 'net.ipv4.tcp_window_scaling = 1'
+    echo 'net.ipv4.tcp_moderate_rcvbuf = 1'
+    echo 'net.ipv4.tcp_sack = 1'
+    echo 'net.ipv4.tcp_dsack = 1'
+    echo 'net.ipv4.tcp_mtu_probing = 1'
+    if sysctl -n net.core.default_qdisc &>/dev/null; then echo 'net.core.default_qdisc = fq'; fi
+    [[ -n "$cc" ]] && echo "net.ipv4.tcp_congestion_control = $cc"
+    for key in rmem wmem; do
+        hi=$(sysctl -n "net.core.${key}_max" 2>/dev/null || true)
+        if [[ "$hi" =~ ^[0-9]+$ ]]; then
+            echo "net.core.${key}_max = $(( hi > max ? hi : max ))"
         fi
-    elif [[ "$multi_tested" == "true" && "$best_s" -ge 4 ]]; then
-        log "  最优配置 ${C_BOLD}${best_s} 流${C_RESET}, 推荐应用层使用相同的并发数"
-    fi
-
-    echo "" >&2
-    ok "  ${C_BOLD}本次调优已生效 ✓${C_RESET}"
-    log "  sysctl 持久化在 $SYSCTL_FILE (重启保留)"
-    log "  原始数据:    ${C_CYAN}jq . $STATE_FILE${C_RESET}"
-    log "  回退所有改动: ${C_CYAN}sudo $SCRIPT_NAME rollback${C_RESET}"
+        values=$(sysctl -n "net.ipv4.tcp_${key}" 2>/dev/null || true)
+        read -r lo mid hi <<<"$values"
+        if [[ "$lo" =~ ^[0-9]+$ && "$mid" =~ ^[0-9]+$ && "$hi" =~ ^[0-9]+$ ]]; then
+            echo "net.ipv4.tcp_${key} = $lo $mid $(( hi > max ? hi : max ))"
+        fi
+    done
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -1815,6 +1063,10 @@ analyze_link() {
 build_sysctl() {
     local profile="$1"
 
+    if [[ "$profile" == peak ]]; then
+        peak_sysctl
+        return
+    fi
     cat <<'BASE'
 # ---- iperf3-tune: base ----
 net.ipv4.tcp_window_scaling = 1
@@ -1903,16 +1155,80 @@ EOF
     esac
 }
 
+# 生成一次配置，保存本次之前的值。写入校验失败时恢复本次之前的运行值，
+# 只有全部成功后才替换持久配置。反复执行保留第一份回退基线。
+apply_peak_sysctl() {
+    local candidate before key actual expected previous output
+    candidate=$(mktemp "${SYSCTL_FILE}.XXXXXX")
+    before=$(mktemp "$STATE_DIR/peak-before.XXXXXX")
+    if ! peak_sysctl > "$candidate"; then
+        rm -f "$candidate" "$before"
+        die "生成 peak 配置失败"
+    fi
+    local failed=0
+    while IFS='=' read -r key expected; do
+        key=${key// /}
+        [[ "$key" == net.* ]] || continue
+        if ! previous=$(sysctl -n "$key" 2>/dev/null); then
+            warn "无法备份 $key，本次不应用"
+            failed=1
+            break
+        fi
+        printf '%s = %s\n' "$key" "$previous" >> "$before"
+    done < "$candidate"
+    if (( failed )); then
+        rm -f "$candidate" "$before"
+        die "备份失败，未写入内核"
+    fi
+    backup_sysctl "$before"
+    if ! output=$(sysctl -p "$candidate" 2>&1); then
+        warn "应用失败 $output"
+        failed=1
+    fi
+    while IFS='=' read -r key expected; do
+        key=${key// /}
+        [[ "$key" == net.* ]] || continue
+        actual=$(sysctl -n "$key" 2>/dev/null || true)
+        if [[ "$(awk '{$1=$1;print}' <<<"$actual")" != "$(awk '{$1=$1;print}' <<<"$expected")" ]]; then
+            warn "校验失败 $key，预期 $expected，读回 $actual"
+            failed=1
+        fi
+    done < "$candidate"
+    if (( ! failed )) && chmod 644 "$candidate" && mv "$candidate" "$SYSCTL_FILE"; then
+        rm -f "$before"
+        ok "已验证并保存 peak 配置，已有网卡队列未替换"
+        return 0
+    fi
+    rm -f "$candidate"
+    if sysctl -p "$before" >/dev/null; then
+        rm -f "$before"
+        die "调优未完成，已重新加载本次修改之前的值"
+    fi
+    die "回退不完整，原值保存在 $before"
+}
+
+
 backup_sysctl() {
-    log "备份当前 sysctl 值到 $SYSCTL_BACKUP"
-    local keys
+    local keys k v tmp
+    tmp=$(mktemp "$STATE_DIR/sysctl.XXXXXX")
+    if [[ -s "$SYSCTL_BACKUP" && -f "$SYSCTL_FILE" ]]; then
+        cat "$SYSCTL_BACKUP" > "$tmp"
+    elif [[ -f "$SYSCTL_FILE" ]]; then
+        die "存在未知来源的 $SYSCTL_FILE 且无回退备份，请先检查"
+    fi
+    if [[ -n "${1:-}" ]]; then
+        awk -F' *= *' '!seen[$1]++' "$tmp" "$1" > "${tmp}.merged"
+        mv "${tmp}.merged" "$SYSCTL_BACKUP"
+        rm -f "$tmp"
+        return 0
+    fi
     keys=$(build_sysctl "$PROFILE" | awk -F' *= *' '/^[a-z]/ {print $1}' | sort -u)
-    : > "$SYSCTL_BACKUP"
-    local k v
     while IFS= read -r k; do
+        if grep -qF "$k = " "$tmp"; then continue; fi
         v=$(sysctl -n "$k" 2>/dev/null || echo "__UNSET__")
-        printf '%s = %s\n' "$k" "$v" >> "$SYSCTL_BACKUP"
+        printf '%s = %s\n' "$k" "$v" >> "$tmp"
     done <<<"$keys"
+    mv "$tmp" "$SYSCTL_BACKUP"
     ok "已备份 $(wc -l <"$SYSCTL_BACKUP") 项 sysctl"
 }
 
@@ -1927,6 +1243,13 @@ write_and_apply_sysctl() {
         return 0
     fi
 
+    if [[ "$profile" == peak ]]; then
+        apply_peak_sysctl
+        return
+    fi
+    if ! sysctl_writable; then
+        warn "当前环境可能不允许修改 sysctl"
+    fi
     backup_sysctl
 
     {
@@ -1988,7 +1311,7 @@ backup_nic() {
     ring=$(ethtool -g "$iface" 2>/dev/null | awk '
         /^Current hardware settings:/ { incur=1; next }
         incur && /^[A-Za-z]/ { gsub(":","",$1); printf "%s=%s;", $1, $2 }
-    ')
+    ') || ring=""
     mtu_cur=$(cat "/sys/class/net/$iface/mtu" 2>/dev/null || echo "")
 
     # 3) RPS / RFS / XPS / IRQ 亲和当前值 (用于精确还原)
@@ -2075,12 +1398,13 @@ restore_nic() {
         [[ -f "/proc/irq/$irq/smp_affinity" ]] && echo "$val" > "/proc/irq/$irq/smp_affinity" 2>/dev/null && m=$((m+1))
     done < <(jq -r '(.irq // [])[] | "\(.irq)\t\(.val)"' "$NIC_BACKUP" 2>/dev/null)
     (( m > 0 )) && ok "  IRQ 亲和已还原 $m 项"
+    return 0
 }
 
 apply_nic_tuning() {
     # v2.9.0: --no-nic-tune 时完全不动网卡硬件 (只 sysctl 生效)
     if [[ $NIC_TUNE -eq 0 ]]; then
-        log "已指定 --no-nic-tune: 跳过全部网卡硬件优化 (offload/ring/RPS/XPS/IRQ), 仅 sysctl 生效"
+        log "当前档位已禁用网卡调整， 跳过全部网卡硬件优化 (offload/ring/RPS/XPS/IRQ), 仅 sysctl 生效"
         return 0
     fi
 
@@ -2103,7 +1427,7 @@ apply_nic_tuning() {
         return 0
     fi
 
-    backup_nic
+    [[ -s "$NIC_BACKUP" ]] || backup_nic
 
     # v2.4.0: 停掉 irqbalance, 否则它会周期性打乱我们设的 IRQ 亲和。rollback 会恢复。
     if [[ $STOP_IRQBALANCE -eq 1 ]] && command -v systemctl >/dev/null 2>&1; then
@@ -2182,287 +1506,6 @@ apply_nic_tuning() {
 }
 
 # ---------------------------------------------------------------------------
-# iperf3 测试
-# ---------------------------------------------------------------------------
-run_iperf3() {
-    local server="$1" port="$2" streams="$3" duration="$4" out="$5"
-    local -a args=(
-        -c "$server" -p "$port" -P "$streams" -t "$duration"
-        -O 2
-        --connect-timeout 5000
-        -J
-    )
-    [[ "$DIRECTION" == "reverse" ]] && args+=(-R)
-    # v2.4.0: 零拷贝 (省发送侧 CPU, 对单流尤其有效)
-    [[ $ZEROCOPY -eq 1 ]] && args+=(-Z)
-    # v2.4.0: 按 BDP 计算的窗口
-    [[ -n "$IPERF3_WINDOW" ]] && args+=(-w "$IPERF3_WINDOW")
-
-    # v2.4.0/v2.6.0: 仅单流时绑核; -A n/m 同时绑本端(n)与远端 server(m, 经协商下发); 多流不绑
-    local -a pre=()
-    if [[ "$streams" -eq 1 && -n "$PIN_CPU" ]]; then
-        local aff="$PIN_CPU"
-        [[ -n "$REMOTE_PIN_CPU" ]] && aff="${PIN_CPU}/${REMOTE_PIN_CPU}"
-        args+=(-A "$aff")
-        command -v taskset >/dev/null 2>&1 && pre=(taskset -c "$PIN_CPU")
-    fi
-
-    # v2.9.2: 不再吞掉 iperf3 stderr, 落到 ${out}.err 便于失败时给出真实原因
-    if [[ ${#pre[@]} -gt 0 ]]; then
-        "${pre[@]}" iperf3 "${args[@]}" > "$out" 2>"${out}.err"
-    else
-        iperf3 "${args[@]}" > "$out" 2>"${out}.err"
-    fi
-}
-
-# v2.9.2: 从 iperf3 输出里提取失败原因 (-J 时错误在 JSON .error; 否则看 stderr)
-iperf3_error_reason() {
-    local out="$1" reason=""
-    if [[ -s "$out" ]]; then
-        reason=$(jq -r '.error // empty' "$out" 2>/dev/null)
-    fi
-    if [[ -z "$reason" && -s "${out}.err" ]]; then
-        reason=$(grep -iE 'error|cannot|unable|refused|denied|no route|timed out|timeout' "${out}.err" 2>/dev/null | head -1) || true
-        [[ -z "$reason" ]] && reason=$(head -1 "${out}.err" 2>/dev/null) || true
-    fi
-    echo "$reason"
-}
-
-parse_iperf3() {
-    local f="$1"
-    local mss="${MSS:-1448}"
-
-    jq -r --argjson mss "$mss" '
-        def bps:
-            if (.end.sum_received? // null) != null then .end.sum_received.bits_per_second
-            elif (.end.sum? // null) != null then .end.sum.bits_per_second
-            else 0 end;
-        def retrans:
-            if (.end.sum_sent.retransmits? // null) != null then .end.sum_sent.retransmits
-            elif (.end.streams? // null) != null then ([.end.streams[].sender.retransmits // 0] | add)
-            else 0 end;
-        def bytes_sent:
-            if (.end.sum_sent.bytes? // null) != null then .end.sum_sent.bytes
-            elif (.end.streams? // null) != null then ([.end.streams[].sender.bytes // 0] | add)
-            else 0 end;
-        def segs:
-            if bytes_sent > 0 then (bytes_sent / $mss | floor) else 0 end;
-        "\(bps / 1000000)|\(retrans)|\(segs)|\(bytes_sent)"
-    ' "$f" 2>/dev/null
-}
-
-bench_streams() {
-    local server="$1" port="$2" streams="$3" duration="$4" repeats="$5"
-
-    local bws=() rts=() rrs=() sgs=() bss=()
-    local i tmp result mbps rt sg bs rr
-
-    for ((i=1; i<=repeats; i++)); do
-        tmp=$(mktemp /tmp/iperf3-tune.XXXXXX.json)
-
-        if ! run_iperf3 "$server" "$port" "$streams" "$duration" "$tmp"; then
-            # v2.9.2: 打印 iperf3 真实失败原因 (此前被吞掉, 无法定位)
-            local _reason; _reason=$(iperf3_error_reason "$tmp")
-            if [[ -n "$_reason" ]]; then
-                warn "  第 $i 次测试失败: ${_reason}"
-            else
-                warn "  第 $i 次测试失败 (iperf3 无输出; 检查连通性/端口/防火墙)"
-            fi
-            rm -f "$tmp" "${tmp}.err"
-            continue
-        fi
-        rm -f "${tmp}.err"
-
-        result=$(parse_iperf3 "$tmp")
-        if [[ $VERBOSE -eq 1 ]]; then
-            cp "$tmp" "${LOG_DIR}/last-iperf3-${streams}-${i}.json" 2>/dev/null || true
-        fi
-        rm -f "$tmp"
-
-        IFS='|' read -r mbps rt sg bs <<<"$result"
-
-        if [[ "$sg" =~ ^[0-9]+$ && $sg -gt 0 ]]; then
-            rr=$(pct "$rt" "$sg")
-        else
-            rr="0.00"
-        fi
-        bws+=("$mbps"); rts+=("$rt"); rrs+=("$rr")
-        sgs+=("$sg");   bss+=("$bs")
-
-        vlog "  run $i/$repeats: ${mbps} Mbps retrans=${rt}/${sg} segs (${rr}%) bytes=${bs}"
-        [[ $i -lt $repeats ]] && sleep 2
-    done
-
-    [[ ${#bws[@]} -eq 0 ]] && { echo '{"streams":'"$streams"',"ok":false}'; return; }
-
-    local med_bw med_rt med_rr med_sg med_bs
-    med_bw=$(median "${bws[@]}")
-    med_rt=$(median "${rts[@]}")
-    med_rr=$(median "${rrs[@]}")
-    med_sg=$(median "${sgs[@]}")
-    med_bs=$(median "${bss[@]}")
-
-    local score
-    score=$(awk -v bw="$med_bw" -v rr="$med_rr" -v k="$RETRANS_PENALTY" \
-        'BEGIN {p=1-k*rr/100; if(p<0)p=0; printf "%.4f", bw*p}')
-
-    jq -n \
-        --argjson streams "$streams" \
-        --arg bw "$med_bw" --arg rt "$med_rt" --arg rr "$med_rr" --arg sc "$score" \
-        --arg sg "$med_sg" --arg bs "$med_bs" \
-        --argjson n "${#bws[@]}" \
-        '{
-            streams: $streams, ok: true,
-            samples: $n,
-            bandwidth_mbps: ($bw|tonumber),
-            retransmits: ($rt|tonumber),
-            est_segments: ($sg|tonumber),
-            bytes_sent: ($bs|tonumber),
-            retrans_rate_pct: ($rr|tonumber),
-            score: ($sc|tonumber)
-        }'
-}
-
-# v2.9.0: 写入失败状态 JSON 并标记 progress, 供 cmd_bench 在全失败时 die
-# (防止自动化系统只看退出码=0 就误判调优成功)
-write_failure_state() {
-    local reason="$1"
-    if [[ -d "$STATE_DIR" ]]; then
-        jq -n --arg ts "$(date -Iseconds)" --arg server "${SERVER:-}" \
-              --argjson port "${PORT:-0}" --arg dir "${DIRECTION:-}" \
-              --arg profile "${PROFILE:-}" --arg reason "$reason" \
-            '{timestamp:$ts, server:$server, port:$port, direction:$dir,
-              profile:$profile, status:"failed", error:$reason,
-              single:null, best:null, all:[]}' > "$STATE_FILE" 2>/dev/null || true
-        if [[ -f "$PROGRESS_FILE" ]]; then
-            jq --arg ts "$(date -Iseconds)" --arg reason "$reason" \
-               '.status="failed" | .finished=$ts | .error=$reason | .best=null' \
-               "$PROGRESS_FILE" > "${PROGRESS_FILE}.tmp" 2>/dev/null \
-               && mv "${PROGRESS_FILE}.tmp" "$PROGRESS_FILE" || true
-        fi
-    fi
-}
-
-find_optimal_parallel() {
-    local server="$1" port="$2" duration="$3" repeats="$4" max_p="$5"
-    local target_bw="${6:-0}" start_p="${7:-1}"
-    local progress_file="${STATE_DIR}/progress.json"
-
-    log "${C_BOLD}========== 多流寻优 ==========${C_RESET}"
-    log "服务端: $server:$port  方向: $DIRECTION  时长: ${duration}s × $repeats 次"
-
-    if [[ -d "$STATE_DIR" ]]; then
-        jq -n \
-            --arg ts "$(date -Iseconds)" --arg server "$server" \
-            --argjson port "$port" --argjson duration "$duration" \
-            --argjson repeats "$repeats" --argjson pid "$$" \
-            '{
-                started: $ts, pid: $pid, server: $server, port: $port,
-                duration: $duration, repeats: $repeats,
-                status: "running", results: []
-            }' > "$progress_file"
-    fi
-
-    local results=()
-    local streams
-    local prev_score=0
-
-    for streams in 1 2 4 8 16 32; do
-        [[ $streams -lt $start_p ]] && continue
-        [[ $streams -gt $max_p ]] && break
-
-        log "${C_BOLD}测试 $streams 流${C_RESET}"
-
-        local r
-        r=$(bench_streams "$server" "$port" "$streams" "$duration" "$repeats")
-        results+=("$r")
-
-        if [[ -f "$progress_file" ]]; then
-            jq --argjson r "$r" --arg ts "$(date -Iseconds)" \
-                '.results += [$r] | .last_update = $ts' \
-                "$progress_file" > "${progress_file}.tmp" \
-                && mv "${progress_file}.tmp" "$progress_file"
-        fi
-
-        local ok bw rt rr sc
-        ok=$(jq -r '.ok' <<<"$r")
-        [[ "$ok" != "true" ]] && continue
-        bw=$(jq -r '.bandwidth_mbps'    <<<"$r")
-        rt=$(jq -r '.retransmits'       <<<"$r")
-        rr=$(jq -r '.retrans_rate_pct'  <<<"$r")
-        sc=$(jq -r '.score'             <<<"$r")
-
-        printf '  → %s%d 流%s: %s%.2f Mbps%s  重传 %s%s 次 (%s%%)%s  评分 %s%.2f%s\n' \
-            "${C_BOLD}" "$streams" "${C_RESET}" \
-            "${C_CYAN}" "$bw" "${C_RESET}" \
-            "${C_YELLOW}" "$rt" "$rr" "${C_RESET}" \
-            "${C_GREEN}" "$sc" "${C_RESET}" >&2
-
-        if (( target_bw > 0 )) && num_ge "$bw" "$target_bw"; then
-            ADAPTIVE_STOP_REASON="parallel-target-reached-${streams}"
-            log "  已达到 NIC 目标 (${bw} >= ${target_bw} Mbps), 停止继续增加并发"
-            break
-        fi
-
-        if num_gt "$rr" "$RETRANS_THRESHOLD"; then
-            if [[ $streams -eq 1 ]] && num_le "$rr" 10; then
-                warn "  单流重传率 ${rr}% > 阈值 ${RETRANS_THRESHOLD}%,"
-                warn "  但单流不早停 (多流可能改善), 继续测下一档"
-            else
-                warn "  重传率 ${rr}% > 阈值 ${RETRANS_THRESHOLD}%, 提前停止寻优"
-                break
-            fi
-        fi
-
-        if [[ $streams -gt 1 ]] && num_lt "$sc" "$(awk -v s="$prev_score" 'BEGIN{print s*0.95}')"; then
-            warn "  评分相对前一档下降 >5%, 提前停止寻优"
-            break
-        fi
-
-        prev_score=$sc
-    done
-
-    local arr; arr=$(printf '%s\n' "${results[@]}" | jq -s '.')
-    local best; best=$(jq '[.[] | select(.ok)] | sort_by(-.score) | .[0]' <<<"$arr")
-
-    if [[ -f "$progress_file" ]]; then
-        jq --arg ts "$(date -Iseconds)" --argjson best "$best" \
-            '.status = "finished" | .finished = $ts | .best = $best' \
-            "$progress_file" > "${progress_file}.tmp" \
-            && mv "${progress_file}.tmp" "$progress_file"
-    fi
-
-    echo ""
-    log "${C_BOLD}========== 寻优结果 ==========${C_RESET}"
-    jq -r '.[] | select(.ok) | "  \(.streams) 流: \(.bandwidth_mbps) Mbps  重传 \(.retransmits) 次 (\(.retrans_rate_pct)%)  评分 \(.score)"' \
-        <<<"$arr" >&2
-
-    # v2.9.0: 无任何成功样本时不再打印 "最优: null 流", 标记 progress 失败, 并 return 1
-    # (即使被直接/单独调用, 函数本身也以非零返回, 杜绝调用方误判成功)
-    if [[ "$best" == "null" || -z "$best" ]]; then
-        warn "本轮多流寻优无任何成功样本 (best=null)"
-        if [[ -f "$progress_file" ]]; then
-            jq --arg ts "$(date -Iseconds)" \
-               '.status="failed" | .finished=$ts | .best=null | .error="multi-stream: no successful sample"' \
-               "$progress_file" > "${progress_file}.tmp" 2>/dev/null \
-               && mv "${progress_file}.tmp" "$progress_file" || true
-        fi
-        jq -n --argjson all "$arr" '{all:$all, best:null}'
-        return 1
-    fi
-
-    local best_s best_bw best_rt best_rr
-    best_s=$(jq -r '.streams'           <<<"$best")
-    best_bw=$(jq -r '.bandwidth_mbps'   <<<"$best")
-    best_rt=$(jq -r '.retransmits'      <<<"$best")
-    best_rr=$(jq -r '.retrans_rate_pct' <<<"$best")
-    ok "最优: ${C_BOLD}${best_s} 流${C_RESET}, ${best_bw} Mbps, 重传 ${best_rt} 次 (${best_rr}%)"
-
-    # 返回完整数组 + best
-    jq -n --argjson all "$arr" --argjson best "$best" '{all:$all, best:$best}'
-}
-
-# ---------------------------------------------------------------------------
 # ★ SSH 远端同步调优 (v2.3.0 关键修复)
 # ---------------------------------------------------------------------------
 
@@ -2470,8 +1513,7 @@ find_optimal_parallel() {
 _ssh_prefix() {
     local -a base=(
         -p "$SSH_PORT"
-        -o StrictHostKeyChecking=no
-        -o UserKnownHostsFile=/dev/null
+        -o StrictHostKeyChecking=accept-new
         -o ConnectTimeout=10
         -o ServerAliveInterval=15
         -o ServerAliveCountMax=4
@@ -2572,7 +1614,7 @@ remote_detect_sudo_mode() {
     local sudo_pw
     sudo_pw=$(remote_sudo_password || true)
     if [[ -n "$sudo_pw" ]]; then
-        if ssh_remote "printf '%s\n' $(printf '%q' "$sudo_pw") | sudo -S -p '' -k true" >/dev/null 2>&1; then
+        if printf '%s\n' "$sudo_pw" | ssh_remote "sudo -S -p '' -k true" >/dev/null 2>&1; then
             REMOTE_SUDO_MODE="sudo-pass"
             return 0
         fi
@@ -2596,7 +1638,7 @@ remote_root_run() {
             local sudo_pw
             sudo_pw=$(remote_sudo_password || true)
             [[ -n "$sudo_pw" ]] || { err "无法读取远端 sudo 密码"; return 1; }
-            ssh_remote "printf '%s\n' $(printf '%q' "$sudo_pw") | sudo -S -p '' -k bash -lc $(printf '%q' "$*")"
+            printf '%s\n' "$sudo_pw" | ssh_remote "sudo -S -p '' -k bash -lc $(printf '%q' "$*")"
             ;;
         *)
             err "远端用户 ${SSH_USER} 不是 root，且无法通过 sudo 自动提权"
@@ -2621,18 +1663,12 @@ mark_remote_iperf3_state() {
 
 stop_remote_iperf3_if_started() {
     [[ -z "$SSH_HOST" ]] && return 0
-    local started="${REMOTE_IPERF3_STARTED:-0}"
-    if [[ -f "${STATE_DIR}/remote.json" ]]; then
-        local rh
-        rh=$(jq -r '.host // ""' "${STATE_DIR}/remote.json" 2>/dev/null)
-        if [[ "$rh" == "$SSH_HOST" ]]; then
-            started=$(jq -r '.iperf3_started_by_tool // 0' "${STATE_DIR}/remote.json" 2>/dev/null || echo 0)
-        fi
-    fi
-    [[ "$started" == "1" || "$started" == "true" ]] || return 0
-
+    [[ "$REMOTE_IPERF3_STARTED" == 1 ]] || return 0
     log "回收本次临时拉起的远端 iperf3 -s (port ${PORT})"
-    remote_root_run "pkill -f 'iperf3 -s -p ${PORT}' >/dev/null 2>&1 || true" >/dev/null 2>&1 || warn "远端 iperf3 -s 清理失败"
+    local pid="${REMOTE_SERVER_PID:-}"
+    if [[ "$pid" =~ ^[1-9][0-9]+$ ]]; then
+        remote_root_run "if [ \"\$(ps -p $pid -o args=)\" = 'iperf3 -s -p $PORT' ]; then kill -TERM $pid; fi" >/dev/null 2>&1 || warn "远端临时服务清理失败"
+    fi
     mark_remote_iperf3_state 0
 }
 
@@ -2645,24 +1681,21 @@ ensure_remote_iperf3_server() {
     fi
 
     warn "远端未发现 iperf3 -s, 尝试自动启动 (端口 ${PORT})"
-    local start_cmd="
-        set -e
-        mkdir -p /var/log/iperf3-tune 2>/dev/null || true
-        iperf3 -s -p ${PORT} -D >/var/log/iperf3-tune/iperf3-server.log 2>&1 || \
-        nohup iperf3 -s -p ${PORT} >/var/log/iperf3-tune/iperf3-server.log 2>&1 < /dev/null &
-    "
-    remote_root_run "$start_cmd" >/dev/null 2>&1 || return 1
-
+    local start_cmd
+    start_cmd="mkdir -p /var/log/iperf3-tune && { nohup iperf3 -s -p $PORT >/var/log/iperf3-tune/iperf3-server.log 2>&1 </dev/null & echo \$!; }"
+    REMOTE_SERVER_PID=$(remote_root_run "$start_cmd") || return 1
+    [[ "$REMOTE_SERVER_PID" =~ ^[1-9][0-9]+$ ]] || return 1
+    mark_remote_iperf3_state 1
     local i
     for i in 1 2 3 4 5; do
         sleep 1
-        if remote_iperf3_running; then
-            mark_remote_iperf3_state 1
+        if remote_iperf3_running && remote_root_run "kill -0 $REMOTE_SERVER_PID" >/dev/null 2>&1; then
             ok "远端 iperf3 -s 已启动 (port ${PORT})"
             return 0
         fi
     done
 
+    stop_remote_iperf3_if_started
     err "远端 iperf3 -s 启动失败或端口 ${PORT} 未进入监听"
     remote_run "tail -20 /var/log/iperf3-tune/iperf3-server.log 2>/dev/null || true" | sed 's/^/    | /' >&2 || true
     return 1
@@ -2774,10 +1807,7 @@ remote_tune() {
 
     local remote_script
     remote_script=$(ssh_remote "mktemp /tmp/iperf3-tune.XXXXXX 2>/dev/null" 2>/dev/null | tr -d '\r' | head -1)
-    if [[ -z "$remote_script" ]]; then
-        remote_script="/tmp/iperf3-tune.$$.${RANDOM}.sh"
-        warn "远端 mktemp 不可用, 回退到 ${remote_script}"
-    fi
+    [[ "$remote_script" =~ ^/tmp/iperf3-tune\.[a-zA-Z0-9]+$ ]] || { err "无法创建有效的远端临时文件"; return 1; }
     jq -n --arg host "$SSH_HOST" --arg path "$remote_script" \
         '{host:$host, script:$path}' > "${STATE_DIR}/remote.json" 2>/dev/null || true
 
@@ -2843,8 +1873,9 @@ remote_rollback() {
         warn "无远端脚本路径记录 (可能从未 remote_tune, 或在别处执行的), 跳过远端 rollback"
         return 0
     fi
+    [[ "$remote_script" =~ ^/tmp/iperf3-tune\.[a-zA-Z0-9.]+$ ]] || die "远端脚本路径无效"
     if ssh_remote "test -f $remote_script"; then
-        ssh_remote "bash $remote_script rollback --yes" || warn "远端 rollback 返回非零"
+        remote_root_run "bash $remote_script rollback --yes" || die "远端回退未完成，已保留脚本"
         stop_remote_iperf3_if_started
         ssh_remote "rm -f $remote_script" >/dev/null 2>&1 || true
     else
@@ -2856,7 +1887,7 @@ remote_rollback() {
 # 子命令实现
 # ---------------------------------------------------------------------------
 cmd_detect() {
-    check_dependencies
+    check_dependencies jq ip awk sed grep sort
     local report; report=$(detect_all)
     print_report "$report"
     if [[ $JSON_OUT -eq 1 ]]; then
@@ -2868,7 +1899,11 @@ cmd_detect() {
 tuning_impact_items() {
     local -a items=()
     items+=("写入并加载 ${SYSCTL_FILE} (profile=${PROFILE}: 调大 TCP 缓冲/队列等内核参数)")
-    items+=("切换 TCP 拥塞控制算法为 ${CONGESTION}, 默认 qdisc 改为 fq")
+    if [[ "$PROFILE" == peak ]]; then
+        items+=("优先使用已加载的 ${CONGESTION}，不可用时保留原算法。默认 qdisc 尝试 fq，不替换现有队列")
+    else
+        items+=("切换 TCP 拥塞控制算法为 ${CONGESTION}, 默认 qdisc 改为 fq")
+    fi
     # v2.9.4: 预先算好 LRO 提示, 避免在 items+=("...$(...)") 里嵌入会返回非零的命令替换
     # (ENABLE_LRO=0 时 $([[..]] && echo) 退出码 1, set -e 下会让 items+= 失败并触发 ERR trap)
     local _lro_note=""
@@ -2878,19 +1913,19 @@ tuning_impact_items() {
         items+=("开启网卡 offload (gro/tso/gso/sg 等${_lro_note})，调大 ring buffer (rollback 会还原)")
         items+=("重设 RPS/RFS/XPS 与网卡 IRQ 亲和 (可能改变中断在 CPU 上的分布; rollback 会还原)")
     else
-        items+=("已指定 --no-nic-tune: 不改动任何网卡硬件 (仅 sysctl 生效)")
+        items+=("当前档位已禁用网卡调整， 不改动任何网卡硬件 (仅 sysctl 生效)")
     fi
     [[ -n "$MTU" ]] && items+=("把网卡 MTU 改为 ${MTU} (两端及中间链路都需支持, 否则可能丢包/不通)") || true
     [[ "$PROFILE" == "extreme" ]] && items+=("extreme 档: 关闭 rp_filter 反向路径过滤 + 1GB 缓冲, 对业务影响显著") || true
-    if [[ "$DIRECTION" == "reverse" && -n "$SSH_HOST" ]]; then
-        items+=("经 SSH 对远端 server ${SSH_HOST} 应用同等调优 (发送端是重点)")
+    if [[ "$CMD" == optimize && -n "$SSH_HOST" ]]; then
+        items+=("经 SSH 调整远端 ${SSH_HOST}，自动安装远端缺失依赖，必要时临时开启 iperf3 服务")
     fi
     printf '%s\n' "${items[@]}"
 }
 
 cmd_tune() {
     require_root
-    check_dependencies
+    check_dependencies >&2
     ensure_dirs
 
     local -a _items=()
@@ -2907,164 +1942,10 @@ cmd_tune() {
     fi
 }
 
-# v2.9.3: 快速连通性探测 — 跑一次 3s 的 iperf3, 成功返回 0; 失败打印真实原因并返回 1。
-# 用最小参数 (不带 -w/-A/-Z), 先确认基本可达, 把"连不上"和"调参问题"区分开。
-probe_iperf3_connectivity() {
-    local tmp; tmp=$(mktemp /tmp/iperf3-tune-probe.XXXXXX.json)
-    local -a a=(-c "$SERVER" -p "$PORT" -t 4 -O 1 --connect-timeout 5000 -J)
-    [[ "$DIRECTION" == "reverse" ]] && a+=(-R)
-    log "连通性探测: iperf3 -c ${SERVER} -p ${PORT} -t 4${DIRECTION:+ ($DIRECTION)} ... (顺带测真实链路速率)"
-    if iperf3 "${a[@]}" > "$tmp" 2>"${tmp}.err"; then
-        local got
-        got=$(jq -r '(.end.sum_received.bits_per_second // .end.sum.bits_per_second // 0)' "$tmp" 2>/dev/null) || got=0
-        rm -f "$tmp" "${tmp}.err"
-        if [[ "$got" =~ ^[0-9.e+]+$ ]] && num_gt "$got" 0; then
-            PROBE_MBPS=$(awk -v b="$got" 'BEGIN{printf "%.0f", b/1000000}')
-            ok "连通性正常 (探测吞吐 ${PROBE_MBPS} Mbps)"
-            return 0
-        fi
-        warn "连通性探测连上了但吞吐为 0 (server 或链路异常)"
-        return 1
-    fi
-    local reason; reason=$(iperf3_error_reason "$tmp")
-    rm -f "$tmp" "${tmp}.err"
-    if [[ -n "$reason" ]]; then
-        err "连通性探测失败: ${reason}"
-    else
-        err "连通性探测失败 (iperf3 无输出; 检查 server/端口/防火墙/IP)"
-    fi
-    return 1
-}
-
-cmd_bench() {
-    check_dependencies
-    ensure_dirs
-    [[ -z "$SERVER" ]] && die "--server IP 必填"
-
-    # v2.7.2: 先在父 shell 探一次 SSH 可达性并缓存, 之后 $() 里的远端helper直接复用,
-    # 避免 SSH 不可达时反复 10s 超时 (尤其 --scan 多次调用远端枚举时)
-    prime_ssh_reachable
-
-    # v2.9.4: 先做连通性探测 (3s), 它同时测出"真实链路吞吐", 用来定窗口比网卡标称(常 10G)准得多。
-    # 连不上就立刻带真实原因失败, 不再浪费 1~2 分钟扫描全 0。
-    probe_iperf3_connectivity || {
-        write_failure_state "iperf3 连通性探测失败 (server=${SERVER}:${PORT}, direction=${DIRECTION})"
-        die "无法连接 iperf3 server ${SERVER}:${PORT} (见上方真实原因)。常见: server 未跑 iperf3 -s / 端口或防火墙 / IP 写错 / -R 方向不支持"
-    }
-
-    # v2.9.4: 用户没显式给 --bandwidth 时, 用实测吞吐(留 2x 余量, 不超 NIC 标称)作为链路容量提示,
-    # 避免按网卡 10G 标称把窗口算得过大, 在低内存/中速链路上把吞吐拖崩。
-    if [[ ! "$BANDWIDTH" =~ ^[1-9][0-9]*$ ]] && num_gt "$PROBE_MBPS" 0; then
-        local nic_mbps; nic_mbps=$(detect_nic_speed_mbps)
-        BANDWIDTH=$(awk -v p="$PROBE_MBPS" -v n="$nic_mbps" 'BEGIN{
-            v=p*2; if(v<100)v=100;            # 至少按 100Mbit 估, 给小链路留点窗口
-            if(n>0 && v>n)v=n;                # 不超过网卡标称
-            printf "%d", v
-        }')
-        log "链路容量(自动): 实测 ${PROBE_MBPS}Mbps → 按 ${BANDWIDTH}Mbit 估算窗口 (可用 --bandwidth 覆盖)"
-    fi
-
-    # v2.4.0: 解析单流绑核与 BDP 窗口 (此时 BANDWIDTH 已是实测值, 窗口更贴合真实链路)
-    resolve_pin_and_window
-    # v2.6.0: 零拷贝发送端严格报告
-    report_zerocopy
-
-    # v3.0.0: scan 模式先单流寻优, 未达到目标时自动继续多流闭环
-    if [[ $SCAN_WINDOW -eq 1 || $SCAN_CONGESTION -eq 1 || $SCAN_CPU -eq 1 || $SCAN_ALL -eq 1 ]]; then
-        local state; state=$(adaptive_scan_optimize)
-        # v2.9.0: 最终确认测试无成功样本 → 写失败状态并非零退出
-        if [[ "$(jq -r '.best.ok // false' <<<"$state" 2>/dev/null)" != "true" ]]; then
-            echo "$state" > "$STATE_FILE" 2>/dev/null || true
-            write_failure_state "单流寻优: 最终确认测试无成功样本 (server=${SERVER}:${PORT}, direction=${DIRECTION})"
-            die "单流寻优最终确认测试失败 (无成功样本)。请检查: server 是否在 ${SERVER}:${PORT} 跑 iperf3 -s、防火墙/端口、方向(-R) 是否正确"
-        fi
-        echo "$state" > "$STATE_FILE"
-
-        local nic_speed=0 iface_name=""
-        iface_name=$(detect_primary_iface) || iface_name=""
-        if [[ -n "$iface_name" && -r "/sys/class/net/$iface_name/speed" ]]; then
-            nic_speed=$(cat "/sys/class/net/$iface_name/speed" 2>/dev/null || echo 0)
-            [[ "$nic_speed" =~ ^-?[0-9]+$ ]] || nic_speed=0
-        fi
-        local rtt_loss rtt loss
-        rtt_loss=$(measure_rtt "$SERVER"); IFS='|' read -r rtt loss <<<"$rtt_loss"
-        analyze_link "$state" "$nic_speed" "$rtt" "$loss"
-
-        ok "闭环最优组合已写入 ${C_CYAN}${STATE_FILE}${C_RESET} (jq '.best,.optimization' 查看)"
-        [[ $JSON_OUT -eq 1 ]] && echo "$state"
-        return 0
-    fi
-
-    log "${C_BOLD}========== iperf3 基准测试 ==========${C_RESET}"
-    log "目标: $SERVER:$PORT  方向: $DIRECTION  时长: ${DURATION}s × $REPEATS 次"
-
-    # 单流基准
-    log "${C_BOLD}单流基准 (用于多流提升比较)${C_RESET}"
-    local single; single=$(bench_streams "$SERVER" "$PORT" 1 "$DURATION" "$REPEATS")
-    # v2.9.0: 单流失败时不再打印 "null Mbps", 明确提示失败
-    local s_ok s_bw s_rr
-    s_ok=$(jq -r '.ok // false' <<<"$single" 2>/dev/null)
-    if [[ "$s_ok" == "true" ]]; then
-        s_bw=$(jq -r '.bandwidth_mbps'    <<<"$single")
-        s_rr=$(jq -r '.retrans_rate_pct'  <<<"$single")
-        ok "单流: ${s_bw} Mbps, 重传率 ${s_rr}%"
-    else
-        warn "单流基准测试失败 (无成功样本), 继续尝试多流寻优"
-    fi
-
-    # 多流寻优 (内部从 1 流开始, 但我们已经测过单流, 仍然让算法走完, 因为它的复测是中位数)
-    local optimal opt_rc
-    optimal=$(find_optimal_parallel "$SERVER" "$PORT" "$DURATION" "$REPEATS" "$MAX_PARALLEL")
-    opt_rc=$?   # v2.9.0: find_optimal_parallel 在无成功样本时返回非零
-
-    # v2.9.0: 单流与多流都无成功样本 → 写失败状态并非零退出 (不让自动化误判成功)
-    local single_ok best_present
-    single_ok=$(jq -r '.ok // false' <<<"$single" 2>/dev/null)
-    best_present=$(jq -r '(.best != null)' <<<"$optimal" 2>/dev/null)
-    if [[ "$single_ok" != "true" && ( "$best_present" != "true" || "$opt_rc" -ne 0 ) ]]; then
-        write_failure_state "所有 iperf3 测试均失败 (server=${SERVER}:${PORT}, direction=${DIRECTION})"
-        die "所有 iperf3 测试均失败 (无成功样本)。请检查: server 是否在 ${SERVER}:${PORT} 跑 iperf3 -s、防火墙/端口、方向(-R) 是否正确"
-    fi
-
-    # 合成 state.json
-    # v2.9.0: 若多流 best 为 null 但单流成功, best 回退到单流结果, 避免 null 向下游传播
-    local state
-    state=$(jq -n \
-        --arg ts "$(date -Iseconds)" \
-        --arg server "$SERVER" --argjson port "$PORT" \
-        --arg dir "$DIRECTION" --arg profile "$PROFILE" \
-        --argjson single "$single" \
-        --argjson opt "$optimal" \
-        '{
-            timestamp: $ts, server: $server, port: $port,
-            direction: $dir, profile: $profile,
-            single: $single,
-            all: ($opt.all // [$single]),
-            best: ($opt.best // (if ($single.ok // false) then $single else null end))
-        }')
-    echo "$state" > "$STATE_FILE"
-
-    # 链路分析
-    local nic_speed=0 iface_name=""
-    iface_name=$(detect_primary_iface) || iface_name=""
-    if [[ -n "$iface_name" && -r "/sys/class/net/$iface_name/speed" ]]; then
-        nic_speed=$(cat "/sys/class/net/$iface_name/speed" 2>/dev/null || echo 0)
-        [[ "$nic_speed" =~ ^-?[0-9]+$ ]] || nic_speed=0
-    fi
-    local rtt_loss rtt loss
-    rtt_loss=$(measure_rtt "$SERVER")
-    IFS='|' read -r rtt loss <<<"$rtt_loss"
-    analyze_link "$state" "$nic_speed" "$rtt" "$loss"
-
-    if [[ $JSON_OUT -eq 1 ]]; then
-        echo "$state"
-    fi
-}
-
 # 完整流程: detect → tune → remote_tune → bench
 cmd_optimize() {
     require_root
-    check_dependencies
+    check_dependencies >&2
     ensure_dirs
 
     [[ -z "$SERVER" ]] && die "--server IP 必填"
@@ -3121,12 +2002,17 @@ cmd_optimize() {
     local bench_rc=0
     cmd_bench || bench_rc=$?
     stop_remote_iperf3_if_started
-    return "$bench_rc"
+    if (( bench_rc )); then
+        warn "本轮系统设置已独立应用，测速未通过或结果不完整。可执行 rollback 回退系统配置"
+        exit "$bench_rc"
+    fi
+    return 0
 }
 
 cmd_rollback() {
     require_root
 
+    local restore_errors=0
     if [[ ! -f "$SYSCTL_BACKUP" ]]; then
         warn "无备份 ($SYSCTL_BACKUP 不存在), 可能从未应用过"
     else
@@ -3140,9 +2026,12 @@ cmd_rollback() {
             k=$(echo "$line" | awk -F' *= *' '{print $1}')
             v=$(echo "$line" | awk -F' *= *' '{print $2}')
             [[ "$v" == "__UNSET__" ]] && continue
-            sysctl -w "${k}=${v}" >/dev/null 2>&1 || warn "  $k 还原失败"
+            sysctl -w "${k}=${v}" >/dev/null 2>&1 || { warn "  $k 还原失败"; restore_errors=1; }
         done < "$SYSCTL_BACKUP"
-        ok "sysctl 已回退"
+        if (( ! restore_errors )); then
+            mv "$SYSCTL_BACKUP" "$SYSCTL_BACKUP.last"
+            ok "sysctl 已回退"
+        fi
     fi
 
     if [[ -f "$NIC_BACKUP" ]]; then
@@ -3160,31 +2049,33 @@ cmd_rollback() {
 
     # v2.9.0: 仅当备份时 irqbalance 在跑才重新启动 (尊重原始状态)
     local irqbal_was
-    irqbal_was=$(jq -r '.irqbalance_active // empty' "$NIC_BACKUP" 2>/dev/null)
+    irqbal_was=$(jq -r '.irqbalance_active == true' "$NIC_BACKUP" 2>/dev/null || echo false)
     if command -v systemctl >/dev/null 2>&1; then
-        if [[ "$irqbal_was" == "false" ]]; then
+        if [[ "$irqbal_was" != "true" ]]; then
             vlog "  原本 irqbalance 未运行, 不重启"
         else
             systemctl start irqbalance >/dev/null 2>&1 && ok "  irqbalance 已恢复" || true
         fi
     fi
 
+    if [[ -f "$NIC_BACKUP" ]]; then mv "$NIC_BACKUP" "$NIC_BACKUP.last"; fi
     # 远端
     if [[ -n "$SSH_HOST" ]]; then
         remote_rollback
     fi
 
-    ok "回退完成"
+    (( restore_errors == 0 )) || die "部分参数未能恢复，已保留原始备份"
+    ok "回退流程结束，请检查上面的警告"
 }
 
 cmd_status() {
     log "${C_BOLD}========== iperf3-tune 状态 ==========${C_RESET}"
 
     if [[ -f "$SYSCTL_FILE" ]]; then
-        ok "sysctl 配置: ${C_CYAN}${SYSCTL_FILE}${C_RESET} 已应用"
+        ok "sysctl 配置: ${C_CYAN}${SYSCTL_FILE}${C_RESET} 文件存在"
         head -3 "$SYSCTL_FILE" >&2
     else
-        warn "未应用 sysctl 优化"
+        warn "未发现本工具的 sysctl 文件"
     fi
 
     local cur_cc cur_qdisc
@@ -3218,6 +2109,12 @@ cmd_status() {
         warn "未运行过 bench (无 $STATE_FILE)"
     fi
 
+    if [[ -r "$STATE_FILE" ]] && jq -e '.mode=="peak"' "$STATE_FILE" >/dev/null; then
+        jq -r '"  时段验收:  \(.status)",
+          (if .multi then "  多流:      \(.multi.streams) 流，\(.multi.bandwidth_mbps // "无结果") Mbps" else "  未测多流" end),
+          ((.single,.multi)|select(.!=null)|"  \(.streams) 流  \(.verdict)  \(.reasons|join("，"))")' "$STATE_FILE" >&2
+    fi
+
     if [[ -f "$PID_FILE" ]]; then
         local pid; pid=$(cat "$PID_FILE")
         if kill -0 "$pid" 2>/dev/null; then
@@ -3244,7 +2141,7 @@ cmd_watch() {
             "",
             (.results[] | "  \(.streams) 流: \(.bandwidth_mbps // "测试中") Mbps  重传 \(.retransmits // "—") (\(.retrans_rate_pct // "—")%)  评分 \(.score // "—")")
         ' "$pf" 2>/dev/null
-        [[ "$(jq -r '.status' "$pf")" == "finished" ]] && break
+        [[ "$(jq -r '.status' "$pf")" != "running" ]] && break
         sleep 3
     done
 }
@@ -3265,11 +2162,20 @@ cmd_stop() {
     local pid; pid=$(cat "$PID_FILE")
     if kill -0 "$pid" 2>/dev/null; then
         log "停止后台任务 PID=$pid"
-        kill -TERM "$pid" 2>/dev/null || true
-        sleep 1
-        kill -KILL "$pid" 2>/dev/null || true
+        if [[ -r "/proc/$pid/cmdline" ]] && grep -aqF 'iperf3-tune' "/proc/$pid/cmdline"; then
+            if command -v pkill >/dev/null; then
+                local child
+                for child in $(pgrep -P "$pid" -f 'iperf3_bench.py' || true); do
+                    pkill -TERM -P "$child" -x iperf3 2>/dev/null || true
+                    kill -TERM "$child" 2>/dev/null || true
+                done
+            fi
+            kill -TERM "$pid" 2>/dev/null || true
+        else
+            die "记录的进程身份不匹配，未停止"
+        fi
     fi
-    pkill -f "iperf3 -c" 2>/dev/null || true
+    # 不结束同机其他用户的 iperf3 进程。
     rm -f "$PID_FILE"
     # v2.7.0: 后台进程被强杀时可能来不及清理转存的密码文件, 这里兜底删除
     rm -f "${STATE_DIR}/.detach-ssh.pw" "${STATE_DIR}/.detach-sudo.pw" 2>/dev/null || true
@@ -3393,29 +2299,37 @@ ${C_BOLD}iperf3-tune v${VERSION}${C_RESET} — iperf3 高速低重传调优工�
   --mss N                      估算重传率用 MSS (默认 1448)
 
 调优参数:
-  --profile NAME               balanced | aggressive | extreme (默认 aggressive)
+  --profile NAME               peak | balanced | aggressive | extreme (默认 aggressive)
+  --peak                       等同 --profile peak，单流和多流独立复测，默认最多 8 流
+  --single-target PCT          peak 单流目标 (默认 80，按 --bandwidth 计算)
+  --min-stability PCT          peak 吞吐稳定度下限 (默认 85)
+  --baseline FILE              比较同条件的平峰 JSON 报告
+  --min-retention PCT          要求相对平峰保留的吞吐 (默认 85)
+  --no-pacing                  peak 不尝试按流限速
+  示例: bash $SCRIPT_NAME bench --peak --server HOST --bandwidth 1000 --json
+  peak 返回码: 0 本时段通过，1 测试错误，2 未达标，3 证据不足。--single 仅验单流。
   --congestion ALGO            TCP 拥塞控制 (默认 bbr, 可选 cubic 等)
-  --retrans-threshold PCT      重传率超过此值时提前停止寻优 (默认 3.0)
+  --retrans-threshold PCT      重传率上限 (peak 默认 0.1，其余 3.0)
   --retrans-penalty K          评分函数重传惩罚系数 (默认 10.0)
-  --target-utilization PCT     scan 闭环目标 NIC 利用率 (默认 85; 0=不设目标)
+  --target-utilization PCT     peak 多流目标 (默认 90)，普通扫描目标 (默认 85)
 
 单流优化参数 (v2.4.0 新增):
   --single                     仅测单流 (等价 --max-parallel 1)
   --window SIZE                手动 TCP 窗口, 如 64M; 不填则按 RTT×带宽 (2.0×BDP) 自动算
                                (会自动夹到内核 wmem/rmem 上限内, 不会设过大跑不起来)
   --window-max SIZE            自动窗口的绝对上限 (默认 96M; 单流高 RTT 打满 2G 用; 会再被内核/内存上限夹小)
-  --bandwidth MBIT             链路容量提示 (Mbit/s) 用于自动算窗口; 不填用 NIC 标称速率
+  --bandwidth MBIT             实际链路容量 (Mbit/s)，peak 不填无法通过验收
                                (注意: NIC 标称常是 10G/25G, 与实际宽带不符时建议显式指定)
   --mtu N                      设置网卡 MTU, 如 9000 开 jumbo frame (两端都需支持)
-  --cpu N                      单流绑定的 本机 CPU 核; 不填自动取 NIC 所在 NUMA node
-  --cpu-remote N               单流绑定的 远端 server CPU 核 (经 iperf3 -A n/m 下发)
+  --cpu N                      单流绑定的 本机 CPU 核; peak 默认不绑，其他档自动选核
+  --cpu-remote N               单流绑定的 远端 server CPU 核 (经 iperf3 -A n,m 下发)
   --no-zerocopy                关闭 iperf3 -Z 零拷贝 (默认开)
 
 单流自动寻优 (v2.5.0 新增, 贪心顺序: 拥塞算法→窗口→CPU):
   --scan                       同时扫描 拥塞算法 + 窗口 + CPU, 自动选最优组合
   --scan-window                只扫描 TCP 窗口 (以 BDP 为锚的多个倍数)
-  --scan-congestion            只扫描拥塞算法 (作用在发送端; -R 时即 server, 需 --ssh-host)
-  --scan-cpu                   扫描 CPU 核, 两端都调 (发送端优先; 远端核需 --ssh-host 枚举)
+  --scan-congestion            按连接请求 -C 并核对发送端，测速不修改全局拥塞算法
+  --scan-cpu                   扫描 CPU 核, 先本机后远端 (远端核需 --ssh-host 枚举)
   --window-list L              自定义窗口候选, 逗号分隔, 如 32M,64M,128M,256M
   --congestion-list L          自定义拥塞算法候选, 逗号分隔, 如 bbr,cubic,bbr2
   --scan-time SECS             扫描阶段每点时长 (默认 10, 比正式短以加速)
@@ -3491,13 +2405,14 @@ SSH 参数 (远端同步调优):
   sudo $SCRIPT_NAME stop
   sudo $SCRIPT_NAME rollback --yes
 
-更多文档: https://github.com/lucifer988/iperf3
+更多文档见本次发布包内 README.md
 EOF
 }
 
 parse_args() {
     [[ $# -eq 0 ]] && { usage; exit 1; }
 
+    local max_set=0 ret_set=0 util_set=0 peak_args=0
     CMD="$1"; shift
 
     case "$CMD" in
@@ -3512,19 +2427,29 @@ parse_args() {
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
+            --server|--port|--time|--duration|--repeats|--max-parallel|--direction|--mss|--profile|--congestion|--retrans-threshold|--retrans-penalty|--target-utilization|--single-target|--min-stability|--min-retention|--baseline|--window|--window-max|--bandwidth|--mtu|--cpu|--cpu-remote|--window-list|--congestion-list|--scan-time|--scan-repeats|--ssh-host|--ssh-user|--ssh-port|--ssh-key|--ssh-pass|--ssh-pass-file|--sudo-pass|--sudo-pass-file)
+                [[ $# -ge 2 && -n "${2:-}" ]] || die "$1 缺少参数值" ;;
+        esac
+        case "$1" in
             --server)          SERVER="$2"; shift 2 ;;
             --port)            PORT="$2"; shift 2 ;;
             --time|--duration) DURATION="$2"; shift 2 ;;
             --repeats)         REPEATS="$2"; shift 2 ;;
-            --max-parallel)    MAX_PARALLEL="$2"; shift 2 ;;
+            --max-parallel)    MAX_PARALLEL="$2"; max_set=1; shift 2 ;;
             --direction)       DIRECTION="$2"; shift 2 ;;
             --mss)             MSS="$2"; shift 2 ;;
 
             --profile)         PROFILE="$2"; shift 2 ;;
             --congestion)      CONGESTION="$2"; shift 2 ;;
-            --retrans-threshold) RETRANS_THRESHOLD="$2"; shift 2 ;;
+            --retrans-threshold) RETRANS_THRESHOLD="$2"; ret_set=1; shift 2 ;;
             --retrans-penalty)   RETRANS_PENALTY="$2"; shift 2 ;;
-            --target-utilization) TARGET_UTILIZATION="$2"; shift 2 ;;
+            --target-utilization) TARGET_UTILIZATION="$2"; util_set=1; shift 2 ;;
+            --peak) PROFILE=peak; shift ;;
+            --single-target) SINGLE_TARGET="$2"; peak_args=1; shift 2 ;;
+            --min-stability) MIN_STABILITY="$2"; peak_args=1; shift 2 ;;
+            --min-retention) MIN_RETENTION="$2"; peak_args=1; shift 2 ;;
+            --baseline) PEAK_BASELINE="$2"; shift 2 ;;
+            --no-pacing) NO_PACING=1; shift ;;
 
             --single)          SINGLE_ONLY=1; shift ;;
             --window)          WINDOW="$2"; shift 2 ;;
@@ -3535,10 +2460,10 @@ parse_args() {
             --cpu-remote)      REMOTE_PIN_CPU="$2"; shift 2 ;;
             --no-zerocopy)     ZEROCOPY=0; shift ;;
 
-            --scan)            SCAN_ALL=1; SCAN_REQUESTED=1; SINGLE_ONLY=1; shift ;;
-            --scan-window)     SCAN_WINDOW=1; SCAN_REQUESTED=1; SINGLE_ONLY=1; shift ;;
-            --scan-congestion) SCAN_CONGESTION=1; SCAN_REQUESTED=1; SINGLE_ONLY=1; shift ;;
-            --scan-cpu)        SCAN_CPU=1; SCAN_REQUESTED=1; SINGLE_ONLY=1; shift ;;
+            --scan)            SCAN_ALL=1; shift ;;
+            --scan-window)     SCAN_WINDOW=1; shift ;;
+            --scan-congestion) SCAN_CONGESTION=1; shift ;;
+            --scan-cpu)        SCAN_CPU=1; shift ;;
             --window-list)     WINDOW_LIST="$2"; shift 2 ;;
             --congestion-list) CONGESTION_LIST="$2"; shift 2 ;;
             --scan-time)       SCAN_TIME="$2"; shift 2 ;;
@@ -3556,7 +2481,7 @@ parse_args() {
             --sudo-ask-pass)   SUDO_ASK_PASS=1; shift ;;
 
             -d|--detach)       DETACH=1; shift ;;
-            -y|--yes)          ASSUME_YES=1; shift ;;
+            -y|--yes)          ASSUME_YES=1; INTERACTIVE=0; shift ;;
             -v|--verbose)      VERBOSE=1; shift ;;
             --json)            JSON_OUT=1; shift ;;
             --dry-run)         DRY_RUN=1; shift ;;
@@ -3576,7 +2501,7 @@ parse_args() {
     done
 
     # v2.7.0: 交互式读取 SSH 密码 (不进 shell history / argv / ps), 写入 600 临时文件
-    if [[ $SSH_ASK_PASS -eq 1 ]]; then
+    if [[ $DRY_RUN -eq 0 && $SSH_ASK_PASS -eq 1 ]]; then
         [[ -n "$SSH_PASS" ]] && warn "同时给了 --ssh-pass 和 --ssh-ask-pass, 以交互输入为准"
         local _p1
         if [[ ! -t 0 ]]; then
@@ -3592,7 +2517,7 @@ parse_args() {
         SSH_PASS_FILE="$_SSH_PASS_TMP"
     fi
 
-    if [[ $SUDO_ASK_PASS -eq 1 ]]; then
+    if [[ $DRY_RUN -eq 0 && $SUDO_ASK_PASS -eq 1 ]]; then
         [[ -n "$SUDO_PASS" ]] && warn "同时给了 --sudo-pass 和 --sudo-ask-pass, 以交互输入为准"
         local _sp1
         if [[ ! -t 0 ]]; then
@@ -3619,7 +2544,7 @@ parse_args() {
     fi
 
     # 从 ssh-pass-file / sudo-pass-file 读密码文件前做权限校验
-    if [[ -z "$SSH_PASS" && -n "$SSH_PASS_FILE" ]]; then
+    if [[ $DRY_RUN -eq 0 && -z "$SSH_PASS" && -n "$SSH_PASS_FILE" ]]; then
         [[ -r "$SSH_PASS_FILE" ]] || die "无法读取 SSH 密码文件: $SSH_PASS_FILE"
         local perm
         perm=$(stat -c "%a" "$SSH_PASS_FILE" 2>/dev/null || echo "")
@@ -3627,7 +2552,7 @@ parse_args() {
             warn "SSH 密码文件 $SSH_PASS_FILE 权限 $perm 不安全, 建议 chmod 600"
         fi
     fi
-    if [[ -z "$SUDO_PASS" && -n "$SUDO_PASS_FILE" ]]; then
+    if [[ $DRY_RUN -eq 0 && -z "$SUDO_PASS" && -n "$SUDO_PASS_FILE" ]]; then
         [[ -r "$SUDO_PASS_FILE" ]] || die "无法读取 sudo 密码文件: $SUDO_PASS_FILE"
         local perm_sudo
         perm_sudo=$(stat -c "%a" "$SUDO_PASS_FILE" 2>/dev/null || echo "")
@@ -3636,39 +2561,53 @@ parse_args() {
         fi
     fi
 
-    # 校验
     case "$PROFILE" in
         balanced|aggressive|extreme) ;;
-        *) die "--profile 必须是 balanced|aggressive|extreme" ;;
+        peak)
+            NIC_TUNE=0
+            STOP_IRQBALANCE=0
+            [[ -z "$MTU" && $ENABLE_LRO -eq 0 ]] || die "peak 档不改 MTU 或 LRO"
+            [[ $max_set -eq 1 ]] || MAX_PARALLEL=8
+            [[ $ret_set -eq 1 ]] || RETRANS_THRESHOLD=0.1
+            [[ $util_set -eq 1 ]] || TARGET_UTILIZATION=90
+            ;;
+        *) die "--profile 必须是 peak|balanced|aggressive|extreme" ;;
     esac
-
-    # v2.4.0: --single 仅测单流; scan 的 SINGLE_ONLY 仅用于复用单流参数阶段
-    [[ $SINGLE_ONLY -eq 1 && $SCAN_REQUESTED -eq 0 ]] && MAX_PARALLEL=1
-    if [[ -n "$MTU" ]]; then
-        [[ "$MTU" =~ ^[0-9]+$ ]] || die "--mtu 必须是正整数 (如 9000)"
+    if [[ "$PROFILE" != peak && ( -n "$PEAK_BASELINE" || $NO_PACING -eq 1 || $peak_args -eq 1 ) ]]; then
+        die "平峰对比、稳定度和限速参数仅用于 --peak"
     fi
-    if [[ "$BANDWIDTH" != "0" ]]; then
-        [[ "$BANDWIDTH" =~ ^[0-9]+$ ]] || die "--bandwidth 必须是整数 Mbit/s"
+    local name value
+    for name in PORT SSH_PORT DURATION REPEATS MAX_PARALLEL MSS SCAN_TIME SCAN_REPEATS; do
+        value="${!name}"
+        [[ "$value" =~ ^[1-9][0-9]{0,7}$ ]] || die "$name 必须是正整数"
+    done
+    (( PORT <= 65535 && SSH_PORT <= 65535 )) || die "端口范围为 1 到 65535"
+    (( DURATION >= 5 && SCAN_TIME >= 3 )) || die "--time 至少 5 秒，--scan-time 至少 3 秒"
+    (( MAX_PARALLEL <= 32 )) || die "--max-parallel 范围为 1 到 32"
+    (( MSS >= 64 && MSS <= 65535 )) || die "--mss 范围为 64 到 65535"
+    if (( SINGLE_ONLY )); then MAX_PARALLEL=1; fi
+    for name in BANDWIDTH PIN_CPU REMOTE_PIN_CPU MTU; do
+        value="${!name}"
+        [[ -z "$value" && "$name" != BANDWIDTH ]] && continue
+        [[ "$value" =~ ^(0|[1-9][0-9]{0,8})$ ]] || die "$name 必须为非负整数"
+    done
+    for name in TARGET_UTILIZATION SINGLE_TARGET RETRANS_THRESHOLD MIN_STABILITY MIN_RETENTION RETRANS_PENALTY; do
+        value="${!name}"
+        [[ "$value" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "$name 必须为非负数"
+        if [[ "$name" != RETRANS_PENALTY ]] && num_gt "$value" 100; then die "$name 不能超过 100"; fi
+    done
+    if [[ "$PROFILE" == peak ]] && { num_le "$SINGLE_TARGET" 0 || num_le "$TARGET_UTILIZATION" 0; }; then
+        die "peak 的两个吞吐目标必须大于 0"
     fi
-    [[ "$TARGET_UTILIZATION" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "--target-utilization 必须是 0 到 100 的数字"
-    if num_lt "$TARGET_UTILIZATION" 0 || num_gt "$TARGET_UTILIZATION" 100; then
-        die "--target-utilization 必须在 0 到 100 之间"
+    [[ "$DIRECTION" == reverse || "$DIRECTION" == forward ]] || die "--direction 必须是 reverse|forward"
+    [[ "$SSH_USER" =~ ^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$ ]] || die "SSH 用户名无效"
+    [[ "$SSH_HOST" != -* && ! "$SSH_HOST" =~ [[:space:]] ]] || die "SSH 地址无效"
+    [[ "$CONGESTION" =~ ^[A-Za-z0-9_]+$ ]] || die "拥塞算法名称无效"
+    [[ -z "$CONGESTION_LIST" || "$CONGESTION_LIST" =~ ^[a-zA-Z0-9_]+(,[a-zA-Z0-9_]+)*$ ]] || die "拥塞候选列表无效"
+    [[ -z "$WINDOW_LIST" || "$WINDOW_LIST" =~ ^[0-9.KkMmGg]+(,[0-9.KkMmGg]+)*$ ]] || die "窗口列表无效"
+    if [[ "$CMD" == bench || "$CMD" == optimize ]]; then
+        [[ -n "$SERVER" && "$SERVER" != -* && ! "$SERVER" =~ [[:space:]] ]] || die "请填写有效 --server"
     fi
-    # v2.5.0: 扫描参数校验
-    [[ "$SCAN_TIME" =~ ^[0-9]+$ ]] || die "--scan-time 必须是正整数"
-    (( SCAN_TIME < 3 )) && die "--scan-time 不能小于 3 秒"
-    [[ "$SCAN_REPEATS" =~ ^[0-9]+$ ]] || die "--scan-repeats 必须是正整数"
-    (( SCAN_REPEATS < 1 )) && die "--scan-repeats 不能小于 1"
-    case "$DIRECTION" in
-        reverse|forward) ;;
-        *) die "--direction 必须是 reverse|forward" ;;
-    esac
-    [[ "$DURATION" =~ ^[0-9]+$ ]] || die "--time 必须是正整数"
-    (( DURATION < 5 )) && die "--time 不能小于 5 秒"
-    [[ "$REPEATS" =~ ^[0-9]+$ ]] || die "--repeats 必须是正整数"
-    (( REPEATS < 1 )) && die "--repeats 不能小于 1"
-
-    # 防止函数末尾的 (( ... )) 在表达式为 0 时返回 1, 触发 ERR trap
     return 0
 }
 
@@ -3686,7 +2625,26 @@ main() {
     # v2.7.0: 启动期统一环境检查 (OS / bash / root / sysfs / procfs)
     preflight_check "$CMD"
 
-    # 后台模式 (注意: "$@" 已包含命令名, 不再额外传 $CMD 以免重复)
+    # 预演在创建目录、探测 SSH、安装依赖和运行网络测试之前返回。
+    if [[ $DRY_RUN -eq 1 ]]; then
+        case "$CMD" in
+            tune|optimize) tuning_impact_items >&2; build_sysctl "$PROFILE" >&2 ;;
+            rollback) log "[dry-run] 将恢复已有备份，未执行"; return 0 ;;
+        esac
+        if [[ "$CMD" == bench || "$CMD" == optimize ]]; then
+            run_benchmark validate
+            log "[dry-run] $SERVER:$PORT $DIRECTION 1..$MAX_PARALLEL 流，实际带宽 $BANDWIDTH Mbps，正式 ${DURATION}s × $REPEATS"
+            if [[ "$PROFILE" == peak ]]; then
+                log "[dry-run] 单流目标 $SINGLE_TARGET%，多流 $TARGET_UTILIZATION%，重传上限 $RETRANS_THRESHOLD%，稳定度下限 $MIN_STABILITY%"
+            fi
+        fi
+        return 0
+    fi
+    if [[ "$CMD" == bench || "$CMD" == optimize ]]; then
+        check_dependencies python3 iperf3 jq >&2
+        run_benchmark validate
+    fi
+
     if [[ $DETACH -eq 1 ]]; then
         case "$CMD" in
             bench|optimize) detach_to_background "$@" ;;
@@ -3697,14 +2655,18 @@ main() {
     # PID file (仅 bench/optimize 在前台跑时)。EXIT 时同时清理 PID 与临时密码文件。
     if [[ "$CMD" == "bench" || "$CMD" == "optimize" ]]; then
         ensure_dirs
+        if command -v flock >/dev/null; then
+            exec 9>"$STATE_DIR/benchmark.lock"
+            flock -n 9 || die "同一状态目录已有测速任务，避免并发干扰"
+        fi
         echo "$$" > "$PID_FILE"
-        trap 'rm -f "$PID_FILE"; _cleanup_tmp' EXIT
+        trap 'stop_remote_iperf3_if_started || true; rm -f "$PID_FILE"; _cleanup_tmp' EXIT
     fi
 
     case "$CMD" in
         detect)   cmd_detect ;;
         tune)     cmd_tune ;;
-        bench)    cmd_bench ;;
+        bench)    cmd_bench || exit $? ;;
         optimize) cmd_optimize ;;
         rollback) cmd_rollback ;;
         status)   cmd_status ;;
@@ -3732,43 +2694,17 @@ cmd_selftest() {
     _t "cpu_mask_single 63/64"  "$(cpu_mask_single 63 64)"  "80000000,0"
     _t "cpu_mask_single 32/64"  "$(cpu_mask_single 32 64)"  "1,0"
 
-    log "${C_BOLD}[窗口] 夹取函数存在性${C_RESET}"
-    _t "clamp_window_bytes 已定义"  "$(declare -F clamp_window_bytes >/dev/null && echo yes || echo no)" "yes"
-    _t "to_bytes 非法输入→0"        "$(to_bytes 'xyz')"          "0"
-
-    log "${C_BOLD}[#6] 全失败判定 (核心安全项)${C_RESET}"
-    # 模拟 cmd_bench 的失败判定逻辑 (用内置假数据, 不调 iperf3)
-    local single='{"streams":1,"ok":false}'
-    local optimal='{"all":[{"ok":false}],"best":null}'
-    local sok bp rc_emul=1
-    sok=$(jq -r '.ok // false' <<<"$single" 2>/dev/null)
-    bp=$(jq -r '(.best != null)' <<<"$optimal" 2>/dev/null)
-    local would_die="no"
-    [[ "$sok" != "true" && ( "$bp" != "true" || "$rc_emul" -ne 0 ) ]] && would_die="yes"
-    _t "全失败 → 会 die 非零"      "$would_die"                 "yes"
-    # 反例: 单流成功时不应 die
-    single='{"streams":1,"ok":true,"bandwidth_mbps":940}'
-    sok=$(jq -r '.ok // false' <<<"$single" 2>/dev/null); would_die="no"
-    [[ "$sok" != "true" && ( "$bp" != "true" || "$rc_emul" -ne 0 ) ]] && would_die="yes"
-    _t "单流成功 → 不 die"         "$would_die"                 "no"
+    log "检查测速模块和参数解析"
+    _t "测速模块可用" "$(SERVER=localhost run_benchmark validate >/dev/null 2>&1 && echo yes || echo no)" "yes"
+    _t "仅单流" "$(parse_args bench --server localhost --single --scan; echo "$MAX_PARALLEL")" "1"
+    _t "peak 验收默认值" "$(parse_args bench --peak --server localhost; echo "$MAX_PARALLEL/$RETRANS_THRESHOLD/$TARGET_UTILIZATION")" "8/0.1/90"
+    _t "peak 不动硬件" "$(parse_args tune --peak; echo "$NIC_TUNE")" "0"
 
     log "${C_BOLD}[#8] LRO 默认关 / 网卡可回退${C_RESET}"
     _t "ENABLE_LRO 默认值"         "$ENABLE_LRO"               "0"
     _t "NIC_TUNE 默认值"           "$NIC_TUNE"                 "1"
     _t "restore_nic 已定义"        "$(declare -F restore_nic >/dev/null && echo yes || echo no)" "yes"
 
-    log "${C_BOLD}[#7] 拥塞算法切换可失败${C_RESET}"
-    # set_sender_congestion 在 DRY_RUN 下 return 0; 这里只验证函数存在且非空实现
-    _t "set_sender_congestion 含 return 1" \
-       "$(declare -f set_sender_congestion | grep -c 'return 1' || true)" "2"
-
-    log "${C_BOLD}[实测崩溃修复] measure_rtt 在不通时不崩脚本${C_RESET}"
-    # 调用 measure_rtt 到一个不可达地址; 关键是脚本不因 grep 无匹配触发 errexit 崩掉
-    local _rtt_out _rtt_rc
-    _rtt_out=$(measure_rtt "203.0.113.250" 2>/dev/null); _rtt_rc=$?
-    _t "measure_rtt 返回码=0(没崩)"   "$_rtt_rc"                  "0"
-    _t "measure_rtt 输出形如 rtt|loss" "$([[ "$_rtt_out" == *"|"* ]] && echo yes || echo no)" "yes"
-    _t "probe_iperf3_connectivity 已定义" "$(declare -F probe_iperf3_connectivity >/dev/null && echo yes || echo no)" "yes"
     _t "密码模式强制 password 认证" \
        "$(declare -f _ssh_prefix | grep -c 'PreferredAuthentications=password' || true)" "1"
 
@@ -3779,10 +2715,7 @@ cmd_selftest() {
 
     log "${C_BOLD}[日志可信度] sysctl 验证 / 多流结论${C_RESET}"
     _t "sysctl_writable 已定义(可靠试写)" "$(declare -F sysctl_writable >/dev/null && echo yes || echo no)" "yes"
-    _t "preflight 用 sysctl_writable 判断" "$(declare -f preflight_check 2>/dev/null | grep -c 'sysctl_writable' || true)" "1"
-    _t "analyze_link 区分是否测多流"      "$([[ $(declare -f analyze_link | grep -c 'multi_tested' || true) -ge 1 ]] && echo yes || echo no)" "yes"
-    _t "不再断言'多流没有意义'"           "$(declare -f analyze_link | grep -c '多流没有意义' || true)" "0"
-
+    _t "预检不写 sysctl" "$(declare -f preflight_check | grep -c 'sysctl_writable' || true)" "0"
     echo "" >&2
     if (( fail == 0 )); then
         ok "自检全部通过 (${pass}/${pass}); 本版 v${VERSION} 关键修复均生效"

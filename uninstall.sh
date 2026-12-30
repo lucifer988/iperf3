@@ -24,7 +24,7 @@ fi
 echo "==> 删除脚本..."
 rm -f "${INSTALL_DIR}/iperf3-tune" \
       "${INSTALL_DIR}/iperf3-tune.sh" \
-      "${INSTALL_DIR}/iperf3-tuned"
+      "${INSTALL_DIR}/iperf3_bench.py" "${INSTALL_DIR}/iperf3-tuned"
 
 echo "==> 保留以下目录 (含配置/历史数据), 如需彻底清理请手动 rm:"
 echo "      /etc/iperf3-tune/"

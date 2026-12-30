@@ -46,6 +46,18 @@ read_config() {
     REPEATS=$(jq -r '.repeats // 3' "$CONFIG_FILE")
     MAX_PARALLEL=$(jq -r '.max_parallel // 32' "$CONFIG_FILE")
     PROFILE=$(jq -r '.profile // "aggressive"' "$CONFIG_FILE")
+    DIRECTION=$(jq -r '.direction // "reverse"' "$CONFIG_FILE")
+    BANDWIDTH=$(jq -r '.bandwidth // 0' "$CONFIG_FILE")
+    MSS=$(jq -r '.mss // 1448' "$CONFIG_FILE")
+    if [[ "$PROFILE" == peak ]]; then
+        NIC_TUNE=0
+        STOP_IRQBALANCE=0
+        TARGET_UTILIZATION=$(jq -r '.target_utilization // 90' "$CONFIG_FILE")
+        SINGLE_TARGET=$(jq -r '.single_target // 80' "$CONFIG_FILE")
+        MIN_STABILITY=$(jq -r '.min_stability // 85' "$CONFIG_FILE")
+        RETRANS_THRESHOLD=$(jq -r '.retrans_threshold // 0.1' "$CONFIG_FILE")
+        NO_PACING=$(jq -r '.no_pacing // 0' "$CONFIG_FILE")
+    fi
     SSH_HOST=$(jq -r '.ssh_host // ""' "$CONFIG_FILE")
     SSH_USER=$(jq -r '.ssh_user // "root"' "$CONFIG_FILE")
     SSH_KEY=$(jq -r '.ssh_key // ""' "$CONFIG_FILE")
@@ -62,14 +74,14 @@ cmd_init() {
     log "${C_BOLD}初始化 iperf3-tuned 配置${C_RESET}"
 
     local server port duration repeats profile
-    local ssh_host ssh_user ssh_key ssh_pass sudo_pass auth_choice
+    local ssh_host="" ssh_user="" ssh_key="" ssh_pass="" sudo_pass="" auth_choice=""
 
     if [[ $INTERACTIVE -eq 1 ]]; then
         read -rp "iperf3 服务端 IP: " server
         read -rp "iperf3 端口 [5201]: " port
         read -rp "单次测试时长秒 [30]: " duration
         read -rp "每档重复次数 [3]: " repeats
-        read -rp "profile (balanced/aggressive/extreme) [aggressive]: " profile
+        read -rp "profile (balanced/aggressive/extreme，peak 请用 --peak --yes 初始化) [aggressive]: " profile
         read -rp "远端 SSH 主机 IP (回车跳过远端同步): " ssh_host
         if [[ -n "$ssh_host" ]]; then
             read -rp "  SSH 用户 [root]: " ssh_user
@@ -96,17 +108,25 @@ cmd_init() {
     repeats="${repeats:-3}"
     profile="${profile:-aggressive}"
     ssh_user="${ssh_user:-root}"
+    if [[ "$profile" == peak ]] && { [[ "$BANDWIDTH" == 0 ]] || (( REPEATS < 3 )); }; then
+        die "peak 监测需提供 --bandwidth，且 --repeats 至少为 3"
+    fi
 
     jq -n \
         --arg server "$server" --argjson port "$port" \
         --argjson duration "$duration" --argjson repeats "$repeats" \
-        --argjson max_parallel 32 --arg profile "$profile" \
+        --argjson max_parallel "$MAX_PARALLEL" --arg profile "$profile" \
+        --arg direction "$DIRECTION" --argjson bandwidth "$BANDWIDTH" --argjson mss "$MSS" \
+        --arg target "$TARGET_UTILIZATION" --arg single "$SINGLE_TARGET" --arg stable "$MIN_STABILITY" \
+        --arg rt "$RETRANS_THRESHOLD" --argjson no_pacing "$NO_PACING" \
         --arg ssh_host "$ssh_host" --arg ssh_user "$ssh_user" \
         --arg ssh_key "$ssh_key" --arg ssh_pass "$ssh_pass" \
         --arg sudo_pass "$sudo_pass" --arg sudo_pass_file "" \
-        --argjson ssh_port 22 \
+        --argjson ssh_port "$SSH_PORT" \
         '{server:$server, port:$port, duration:$duration, repeats:$repeats,
-          max_parallel:$max_parallel, profile:$profile,
+          max_parallel:$max_parallel, profile:$profile, direction:$direction, bandwidth:$bandwidth, mss:$mss,
+          target_utilization:($target|tonumber), single_target:($single|tonumber), min_stability:($stable|tonumber),
+          retrans_threshold:($rt|tonumber), no_pacing:$no_pacing,
           ssh_host:$ssh_host, ssh_user:$ssh_user,
           ssh_key:$ssh_key, ssh_pass:$ssh_pass, sudo_pass:$sudo_pass, sudo_pass_file:$sudo_pass_file, ssh_port:$ssh_port}' \
         > "$CONFIG_FILE"
@@ -128,10 +148,13 @@ cmd_run() {
     # v2.7.0: 守护进程在无 tty 环境运行, 显式跳过交互确认 (等价 --yes)
     ASSUME_YES=1
 
+    CMD=optimize
+    check_dependencies python3 iperf3 jq
+    run_benchmark validate
     cmd_optimize
 
     # v2.9.0: 仅在结果有效 (非 failed) 时更新 baseline, 避免失败结果覆盖已知良好基线
-    if [[ -f "$STATE_FILE" ]] && [[ "$(jq -r '.status // "ok"' "$STATE_FILE" 2>/dev/null)" != "failed" ]]; then
+    if [[ -f "$STATE_FILE" ]] && jq -e '(.status == "ok" or .status == "passed") and .best.ok == true' "$STATE_FILE" >/dev/null; then
         cp "$STATE_FILE" "$BASELINE_FILE"
         ok "baseline 已保存到 $BASELINE_FILE"
     else
@@ -154,10 +177,13 @@ cmd_canary() {
     local base_streams base_bw base_rr
     base_streams=$(jq -r '.best.streams // 4' "$BASELINE_FILE")
     base_bw=$(jq -r '.best.bandwidth_mbps // 0' "$BASELINE_FILE")
-    base_rr=$(jq -r '.best.retrans_rate_pct // 0' "$BASELINE_FILE")
+    base_rr=$(jq -r '.best.retrans_rate_pct' "$BASELINE_FILE")
+    [[ "$base_rr" != null ]] || { warn "基线缺少重传统计，跳过回退判断"; return 1; }
     log "Baseline: ${base_streams} 流, ${base_bw} Mbps, 重传率 ${base_rr}%"
 
-    local cur; cur=$(bench_streams "$SERVER" "$PORT" "$base_streams" 10 1)
+    local cur
+    cur=$(run_benchmark canary) || { warn "监测失败，保留原配置"; return 1; }
+    jq -e '.retrans_rate_pct != null' <<<"$cur" >/dev/null || { warn "重传未知，跳过回退判断"; return 1; }
     local cur_bw cur_rr
     cur_bw=$(jq -r '.bandwidth_mbps' <<<"$cur")
     cur_rr=$(jq -r '.retrans_rate_pct' <<<"$cur")
@@ -185,15 +211,19 @@ cmd_canary() {
 
     local should_rollback=0
     if num_gt "$bw_drop_pct" 20; then
-        warn "带宽下降 ${bw_drop_pct}% > 20%, 触发回退"
+        warn "带宽下降 ${bw_drop_pct}% > 20%, 需检查"
         should_rollback=1
     fi
     if num_gt "$rt_inc_pct" 100 && num_gt "$cur_rr" 0.5; then
-        warn "重传率增加 ${rt_inc_pct}% > 100%, 触发回退"
+        warn "重传率增加 ${rt_inc_pct}% > 100%, 需检查"
         should_rollback=1
     fi
 
     if [[ $should_rollback -eq 1 ]]; then
+        if [[ "$PROFILE" == peak ]]; then
+            warn "本次监测出现波动，请复测单流与多流，peak 档不依据一次短测自动回退"
+            return 1
+        fi
         cmd_rollback
         mv "$BASELINE_FILE" "${BASELINE_FILE}.failed" 2>/dev/null || true
         return 1
@@ -287,7 +317,7 @@ cmd_daemon_status() {
     log "${C_BOLD}========== daemon 状态 ==========${C_RESET}"
     if ! have_systemd; then
         warn "未检测到 systemd: 定时任务功能不可用 (本机非 systemd)"
-        [[ -f "$CONFIG_FILE" ]] && log "配置: $(jq -c '.' "$CONFIG_FILE")"
+        [[ -f "$CONFIG_FILE" ]] && log "配置: $(jq -c 'del(.ssh_pass,.sudo_pass)' "$CONFIG_FILE")"
         cmd_status
         return 0
     fi
@@ -300,7 +330,7 @@ cmd_daemon_status() {
     if systemctl is-enabled iperf3-tuned-canary.timer >/dev/null 2>&1; then
         ok "canary timer: 已启用"
     fi
-    [[ -f "$CONFIG_FILE" ]] && log "配置: $(jq -c '.' "$CONFIG_FILE")"
+    [[ -f "$CONFIG_FILE" ]] && log "配置: $(jq -c 'del(.ssh_pass,.sudo_pass)' "$CONFIG_FILE")"
     [[ -f "$BASELINE_FILE" ]] && log "baseline 存在"
     [[ -f "$CANARY_FILE" ]] && {
         log "金丝雀检查记录:"

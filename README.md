@@ -1,1075 +1,150 @@
-# iperf3-tune
+# iperf3-tune 3.1.0 · 低重传与晚高峰测试
 
-`iperf3-tune` 是一个面向 Linux 的 iperf3 网络调优与测速辅助工具，目标是提升 iperf3 实测吞吐，尤其适合单流、反向测试 `-R`、跨地域高 RTT、VPS/云服务器下行测速等场景。
+本包基于上传的 3.0.0 修改，适用于 Linux。新档位 `--peak` 分别测单条 TCP 连接和多条并行连接。单流不达标时，多流再快也不能抵消。原来的普通档位仍可使用。
 
-当前源码版本：`3.0.0`
+**先运行 `bench --peak`。** 它只修改测速连接参数，保存本地报告。`tune` 和 `optimize` 才会写入系统设置。程序无法增加运营商分给你的晚高峰容量，也不能保证游戏、视频、UDP 或其他业务获得相同结果。真实线路只有在目标时段实测后才能判断。
 
-## 功能概览
+## 1. 准备两端
 
-`iperf3-tune` 可以做这些事：
+使用你有权测试的两台机器。建议两端 iperf3 3.16 或更新版，以便并行流利用不同 CPU 核。旧版可测多连接，不能据此断言多线程性能。测试对端自身带宽、CPU 和方向也会影响结果。
 
-* 检测当前系统网络瓶颈；
-* 应用 TCP/sysctl 调优；
-* 调整网卡 offload、ring buffer、RPS/XPS、IRQ 亲和；
-* 自动选择 TCP 拥塞控制算法；
-* 自动估算或扫描 TCP 窗口；
-* 单流测速时自动绑核；
-* 支持 iperf3 零拷贝发送；
-* 支持本机和远端双端调优；
-* 支持 SSH 私钥、SSH 密码、交互式密码输入；
-* 支持 `--scan` 自动寻优；
-* 支持 `--dry-run` 预演；
-* 支持 `rollback` 回退；
-* 支持 systemd timer 定时重新优化；
-* 支持金丝雀测速监控。
-
-## 支持系统
-
-安装脚本支持常见 Linux 发行版：
-
-* Debian / Ubuntu / Mint / Kali / Pop / Deepin
-* RHEL / CentOS / Rocky / AlmaLinux / Fedora / Amazon Linux / Oracle Linux / openEuler
-* Arch / Manjaro / EndeavourOS / Garuda
-* Alpine
-* openSUSE / SLES
-
-脚本依赖 Linux 的 `sysctl`、`procfs`、`sysfs`、`ethtool`，不支持 macOS 或 Windows 原生环境。
-
-## 安装
-
-推荐使用 `bash install.sh`，不要直接依赖脚本可执行位。
-
-```bash
-git clone --depth=1 --branch main https://github.com/lucifer988/iperf3.git
-cd iperf3
-sudo bash install.sh
-```
-
-安装完成后会安装：
-
-```text
-/usr/local/sbin/iperf3-tune
-/usr/local/sbin/iperf3-tuned
-/usr/local/sbin/iperf3-tune.sh -> /usr/local/sbin/iperf3-tune
-/etc/iperf3-tune/
-/var/lib/iperf3-tune/
-/var/log/iperf3-tune/
-```
-
-验证安装：
-
-```bash
-/usr/local/sbin/iperf3-tune --version
-/usr/local/sbin/iperf3-tune selftest
-/usr/local/sbin/iperf3-tune --help
-```
-
-当前版本应输出：
-
-```text
-3.0.0
-```
-
-确认当前 shell 调用的是新版：
-
-```bash
-type -a iperf3-tune
-which -a iperf3-tune
-```
-
-如果 PATH 里有旧版本，建议直接使用全路径：
-
-```bash
-/usr/local/sbin/iperf3-tune --version
-```
-
-## 升级 / 干净重装
-
-```bash
-cd ~
-
-rm -rf ~/iperf3
-sudo rm -f /usr/local/sbin/iperf3-tune \
-           /usr/local/sbin/iperf3-tune.sh \
-           /usr/local/sbin/iperf3-tuned
-
-git clone --depth=1 --branch main https://github.com/lucifer988/iperf3.git
-cd ~/iperf3
-
-sudo bash install.sh
-
-hash -r
-
-/usr/local/sbin/iperf3-tune --version
-/usr/local/sbin/iperf3-tune selftest
-type -a iperf3-tune
-```
-
-## 快速开始
-
-### 1. 仅检测，不修改系统
-
-```bash
-sudo iperf3-tune detect
-```
-
-### 2. 仅本机调优，不测速
-
-```bash
-sudo iperf3-tune tune --profile aggressive
-```
-
-### 3. 完整流程：检测 + 本机调优 + 远端调优 + 测速
-
-使用 SSH 私钥：
-
-```bash
-sudo iperf3-tune optimize --server 1.2.3.4 --port 5201 --ssh-host 1.2.3.4 --ssh-user root --ssh-port 22 --ssh-key ~/.ssh/id_rsa --profile aggressive --time 30 --repeats 3 --yes
-```
-
-使用 SSH 密码交互输入：
-
-```bash
-sudo iperf3-tune optimize --server 1.2.3.4 --port 5201 --ssh-host 1.2.3.4 --ssh-user root --ssh-port 22 --ssh-ask-pass --profile aggressive --time 30 --repeats 3 --yes
-```
-
-运行后会提示输入 SSH 密码。输入时终端通常不会显示字符或星号，输完回车即可。
-
-## 重要说明：reverse 和 forward
-
-默认方向是：
-
-```text
---direction reverse
-```
-
-也就是 iperf3 的 `-R` 模式。
-
-在 `reverse` 模式下：
-
-```text
-远端 server 是发送端
-本机 client 是接收端
-```
-
-所以做下行测速时，远端 server 的调优非常重要。建议同时提供：
-
-```bash
---ssh-host 1.2.3.4
-```
-
-这样脚本可以登录远端进行同步调优、启动 iperf3 server、扫描远端拥塞算法和 CPU 绑核。
-
-如果要测上行，使用：
-
-```bash
---direction forward
-```
-
-## 自动扫描寻优
-
-### 一键扫描
-
-```bash
-sudo iperf3-tune optimize --scan --server 1.2.3.4 --port 5201 --ssh-host 1.2.3.4 --ssh-user root --ssh-port 22 --ssh-ask-pass --profile aggressive --time 30 --repeats 3 --yes
-```
-
-`--scan` 会组合启用：
-
-```text
---scan-congestion
---scan-window
---scan-cpu
-```
-
-`--scan` 现在是目标反馈闭环：先按“拥塞算法 → TCP 窗口 → CPU”完成单流寻优；如果单流未达到 NIC 标称速率的目标利用率（默认 85%），会自动继续测试 `-P 2/4/8/16/32`，达到目标或评分/重传率表明继续无收益时停止。`--single` 仍严格只测单流。
-
-扫描逻辑大致是：
-
-```text
-单流参数寻优 -> NIC 利用率判断 -> 多流并发寻优 -> 达标/无收益停止
-```
-
-### 只扫描拥塞算法
-
-```bash
-sudo iperf3-tune optimize --scan-congestion --server 1.2.3.4 --ssh-host 1.2.3.4 --ssh-user root --ssh-ask-pass --yes
-```
-
-自定义拥塞算法列表：
-
-```bash
---congestion-list bbr,cubic,bbr2
-```
-
-### 只扫描 TCP 窗口
-
-```bash
-sudo iperf3-tune optimize --scan-window --server 1.2.3.4 --ssh-host 1.2.3.4 --ssh-user root --ssh-ask-pass --yes
-```
-
-自定义窗口列表：
-
-```bash
---window-list 16M,32M,64M,96M
-```
-
-### 只扫描 CPU
-
-```bash
-sudo iperf3-tune optimize --scan-cpu --server 1.2.3.4 --ssh-host 1.2.3.4 --ssh-user root --ssh-ask-pass --yes
-```
-
-在 `reverse` 模式下，server 是发送端，CPU 扫描会优先关注远端发送端。
-
-### 调整扫描时长
-
-扫描阶段默认比正式测试短。可以手动指定：
-
-```bash
---scan-time 10
---scan-repeats 1
-```
-
-例如：
-
-```bash
-sudo iperf3-tune optimize --scan --scan-time 15 --scan-repeats 2 --server 1.2.3.4 --ssh-host 1.2.3.4 --ssh-user root --ssh-ask-pass --yes
-```
-
-## SSH 认证方式
-
-### 推荐：SSH 私钥
-
-```bash
---ssh-key ~/.ssh/id_rsa
-```
-
-完整示例：
-
-```bash
-sudo iperf3-tune optimize --server 1.2.3.4 --ssh-host 1.2.3.4 --ssh-user root --ssh-key ~/.ssh/id_rsa --yes
-```
-
-### 推荐：交互式密码
-
-```bash
---ssh-ask-pass
---sudo-ask-pass
-```
-
-示例：
-
-```bash
-sudo iperf3-tune optimize --server 1.2.3.4 --ssh-host 1.2.3.4 --ssh-user root --ssh-port 22 --ssh-ask-pass --sudo-ask-pass --yes
-```
-
-这种方式不会把 SSH 密码直接写进 shell history。
-
-### sudo 密码单独指定
-
-如果远端 SSH 密码和 sudo 密码不同，优先显式提供 sudo 密码：
-
-```bash
---sudo-pass 'your_sudo_password'
-```
-
-或：
-
-```bash
---sudo-pass-file /root/.ssh/iperf3-sudo-pass
-```
-
-也可以交互输入：
-
-```bash
---sudo-ask-pass
-```
-
-示例：
-
-```bash
-sudo iperf3-tune optimize --server 1.2.3.4 --ssh-host 1.2.3.4 --ssh-user admin --ssh-ask-pass --sudo-ask-pass --yes
-```
-
-### 不推荐：命令行明文密码
-
-```bash
---ssh-pass 'your_password'
-```
-
-示例：
-
-```bash
-sudo iperf3-tune optimize --server 1.2.3.4 --ssh-host 1.2.3.4 --ssh-user root --ssh-pass 'your_password' --yes
-```
-
-注意：命令行明文密码可能出现在 shell history、进程参数或审计日志中，不建议生产使用。
-
-### 密码文件
-
-```bash
---ssh-pass-file /root/.ssh/iperf3-pass
-```
-
-建议权限：
-
-```bash
-chmod 600 /root/.ssh/iperf3-pass
-```
-
-## 依赖安装
-
-从当前版本起，脚本在本机仍保持保守策略：默认不自动安装本机缺失依赖，缺依赖时会提示手动安装命令；如需允许本机自动安装，可显式加：
-
-```bash
---auto-install
-```
-
-但在 `optimize` 的远端流程里，只要你提供了可登录且可提权的 SSH 凭据，脚本会默认自动完成这些动作：
-
-```text
-1. SSH 登录远端
-2. 自动判断 root / sudo 免密 / sudo 密码提权
-3. 自动安装远端缺失依赖（至少包括 iperf3 / jq / ethtool / iproute2 / sysstat / sshpass）
-4. 自动执行远端 tune
-5. 自动启动并校验远端 iperf3 -s
-6. 测试结束后自动回收“本次脚本临时拉起”的远端 iperf3 -s
-```
-
-也就是说，生产使用时远端通常不需要你提前手工装 `iperf3` 或其它依赖。你只需要保证：
-
-```text
-- SSH 能登录
-- 登录用户是 root，或具备 sudo 权限
-- 如果不是免密 sudo，可以直接额外提供 --sudo-pass / --sudo-pass-file / --sudo-ask-pass
-- 如果没有单独提供 sudo 密码，脚本默认回退为“sudo 密码与 SSH 密码相同”
-- 如果远端 iperf3 -s 原本就在跑，脚本不会关掉它；只会回收本次自己临时拉起的进程
-```
-
-如果你只想让本机也自动安装缺失依赖，再额外加：
-
-```bash
---auto-install
-```
-
-禁用本机自动安装：
-
-```bash
---no-auto-install
-```
-
-密码 SSH 模式依赖 `sshpass`。如果使用：
-
-```text
---ssh-pass
---ssh-pass-file
---ssh-ask-pass
-```
-
-但系统没有 `sshpass`，可以手动安装：
-
-Debian / Ubuntu：
-
-```bash
-sudo apt-get install -y sshpass
-```
-
-或者让脚本安装：
-
-```bash
---auto-install
-```
-
-## 常用命令
-
-### detect
-
-仅检测系统瓶颈，不修改系统：
-
-```bash
-sudo iperf3-tune detect
-```
-
-### tune
-
-只应用本机调优，不跑 iperf3 测试：
-
-```bash
-sudo iperf3-tune tune --profile aggressive
-```
-
-### bench
-
-只跑 iperf3 测试，不做系统调优：
-
-```bash
-sudo iperf3-tune bench --server 1.2.3.4 --port 5201 --direction reverse --time 30 --repeats 3
-```
-
-### optimize
-
-完整流程：
-
-```bash
-sudo iperf3-tune optimize --server 1.2.3.4 --port 5201 --direction reverse --ssh-host 1.2.3.4 --ssh-user root --ssh-ask-pass --profile aggressive --time 30 --repeats 3 --yes
-```
-
-### rollback
-
-回退本机调优：
-
-```bash
-sudo iperf3-tune rollback
-```
-
-带远端回退：
-
-```bash
-sudo iperf3-tune rollback --ssh-host 1.2.3.4 --ssh-user root --ssh-ask-pass --yes
-```
-
-### status
-
-查看状态：
-
-```bash
-sudo iperf3-tune status
-```
-
-### selftest
-
-检查当前安装的脚本关键修复是否生效：
-
-```bash
-iperf3-tune selftest
-```
-
-## profile 档位
-
-支持三档：
-
-```text
-balanced
-aggressive
-extreme
-```
-
-推荐选择：
-
-| profile    | 适合场景            | 说明          |
-| ---------- | --------------- | ----------- |
-| balanced   | 1G / 2.5G 普通链路  | 比较稳妥，影响较小   |
-| aggressive | 10G 或希望尽量跑满单流   | 默认推荐        |
-| extreme    | 25G+、高 RTT、长肥管道 | 更激进，对业务影响更大 |
-
-使用示例：
-
-```bash
-sudo iperf3-tune tune --profile balanced
-sudo iperf3-tune tune --profile aggressive
-sudo iperf3-tune tune --profile extreme
-```
-
-生产环境建议先用：
-
-```bash
-sudo iperf3-tune tune --profile aggressive --dry-run
-```
-
-确认影响项后再执行正式调优。
-
-## dry-run 预演
-
-`--dry-run` 只打印将要修改的内容，不实际修改系统。
-
-```bash
-sudo iperf3-tune tune --profile aggressive --dry-run
-```
-
-完整流程预演：
-
-```bash
-sudo iperf3-tune optimize --server 1.2.3.4 --ssh-host 1.2.3.4 --ssh-user root --ssh-ask-pass --profile aggressive --dry-run
-```
-
-## 非交互执行
-
-修改系统的命令会列出影响项并要求确认。
-
-非交互环境中必须加：
-
-```bash
---yes
-```
-
-例如：
-
-```bash
-sudo iperf3-tune optimize --server 1.2.3.4 --ssh-host 1.2.3.4 --ssh-user root --ssh-ask-pass --profile aggressive --yes
-```
-
-## 单流优化
-
-仅测试单流：
-
-```bash
-sudo iperf3-tune optimize --single --server 1.2.3.4 --ssh-host 1.2.3.4 --ssh-user root --ssh-ask-pass --yes
-```
-
-`--single` 等价于只关注单流测试，适合排查单线程跑不满的问题。
-
-手动指定最大并发流：
-
-```bash
---max-parallel 8
-```
-
-例如：
-
-```bash
-sudo iperf3-tune bench --server 1.2.3.4 --max-parallel 8
-```
-
-## TCP 窗口相关
-
-手动指定 TCP 窗口：
-
-```bash
---window 64M
-```
-
-示例：
-
-```bash
-sudo iperf3-tune bench --server 1.2.3.4 --window 64M
-```
-
-指定窗口上限：
-
-```bash
---window-max 96M
-```
-
-手动指定链路带宽，用于 BDP 估算：
-
-```bash
---bandwidth 2000
-```
-
-单位是 Mbit/s。例如 2Gbps：
-
-```bash
-sudo iperf3-tune optimize --server 1.2.3.4 --bandwidth 2000 --profile aggressive --yes
-```
-
-## CPU 绑核
-
-手动指定本机 CPU 核：
-
-```bash
---cpu 2
-```
-
-手动指定远端 server CPU 核：
-
-```bash
---cpu-remote 3
-```
-
-示例：
-
-```bash
-sudo iperf3-tune optimize --server 1.2.3.4 --ssh-host 1.2.3.4 --ssh-user root --ssh-ask-pass --cpu 2 --cpu-remote 3 --yes
-```
-
-自动扫描 CPU：
-
-```bash
---scan-cpu
-```
-
-## 零拷贝
-
-默认启用 iperf3 零拷贝发送。
-
-禁用零拷贝：
-
-```bash
---no-zerocopy
-```
-
-示例：
-
-```bash
-sudo iperf3-tune bench --server 1.2.3.4 --no-zerocopy
-```
-
-## MTU / Jumbo Frame
-
-设置 MTU：
-
-```bash
---mtu 9000
-```
-
-示例：
-
-```bash
-sudo iperf3-tune optimize --server 1.2.3.4 --ssh-host 1.2.3.4 --ssh-user root --ssh-ask-pass --mtu 9000 --yes
-```
-
-注意：MTU 9000 需要本机、远端和中间链路都支持。否则可能导致丢包或连接异常。
-
-## 网卡硬件调优开关
-
-默认会尝试做网卡相关优化，包括：
-
-```text
-offload
-ring buffer
-RPS/RFS/XPS
-IRQ affinity
-```
-
-只调 sysctl，不动网卡硬件：
-
-```bash
---no-nic-tune
-```
-
-示例：
-
-```bash
-sudo iperf3-tune tune --profile aggressive --no-nic-tune
-```
-
-默认不启用 LRO，因为 LRO 对转发、桥接、虚拟化、抓包等场景不友好。
-
-显式启用 LRO：
-
-```bash
---enable-lro
-```
-
-不停止 irqbalance：
-
-```bash
---no-stop-irqbalance
-```
-
-## 指定主网卡
-
-脚本会自动探测主网卡。如果探测失败，可以通过环境变量指定：
-
-```bash
-PRIMARY_IFACE=eth0 sudo iperf3-tune tune --profile aggressive
-```
-
-完整示例：
-
-```bash
-PRIMARY_IFACE=ens3 sudo iperf3-tune optimize --server 1.2.3.4 --ssh-host 1.2.3.4 --ssh-user root --ssh-ask-pass --yes
-```
-
-## JSON 输出
-
-需要机器可读输出时：
-
-```bash
---json
-```
-
-示例：
-
-```bash
-sudo iperf3-tune detect --json
-```
-
-## 后台运行
-
-`bench` 和 `optimize` 支持后台运行：
-
-```bash
---detach
-```
-
-示例：
-
-```bash
-sudo iperf3-tune optimize --detach --server 1.2.3.4 --ssh-host 1.2.3.4 --ssh-user root --ssh-key ~/.ssh/id_rsa --yes
-```
-
-查看日志：
-
-```bash
-sudo iperf3-tune tail
-```
-
-停止任务：
-
-```bash
-sudo iperf3-tune stop
-```
-
-## systemd 定时任务 / 金丝雀监控
-
-安装脚本会安装 `iperf3-tuned`，但不会自动启用 systemd timer。
-
-初始化配置：
-
-```bash
-sudo iperf3-tuned init
-```
-
-也可以非交互初始化：
-
-```bash
-sudo iperf3-tuned init --server 1.2.3.4 --port 5201 --direction reverse --ssh-host 1.2.3.4 --ssh-user root --ssh-key ~/.ssh/id_rsa --profile aggressive --time 30 --repeats 3 --yes
-```
-
-安装定时任务：
-
-```bash
-sudo iperf3-tuned install
-```
-
-默认 timer：
-
-```text
-主优化任务：每周日 22:00
-金丝雀检查：每 6 小时一次
-```
-
-立即跑一次完整流程：
-
-```bash
-sudo iperf3-tuned run
-```
-
-手动触发一次金丝雀检查：
-
-```bash
-sudo iperf3-tuned canary
-```
-
-查看 daemon 状态：
-
-```bash
-sudo iperf3-tuned status
-```
-
-卸载 timer：
-
-```bash
-sudo iperf3-tuned uninstall
-```
-
-回退本机和远端：
-
-```bash
-sudo iperf3-tuned rollback
-```
-
-## 常用完整示例
-
-### 远端 root + SSH 密码 + 反向下行 + 自动扫描
-
-```bash
-sudo iperf3-tune optimize --scan --auto-install --direction reverse --server 1.2.3.4 --port 5201 --ssh-host 1.2.3.4 --ssh-user root --ssh-port 22 --ssh-ask-pass --profile aggressive --time 30 --repeats 3 --yes
-```
-
-### 远端 root + SSH 私钥 + 反向下行 + 自动扫描
-
-```bash
-sudo iperf3-tune optimize --scan --auto-install --direction reverse --server 1.2.3.4 --port 5201 --ssh-host 1.2.3.4 --ssh-user root --ssh-port 22 --ssh-key ~/.ssh/id_rsa --profile aggressive --time 30 --repeats 3 --yes
-```
-
-### 只测试，不修改系统
-
-```bash
-sudo iperf3-tune bench --direction reverse --server 1.2.3.4 --port 5201 --time 30 --repeats 3
-```
-
-### 低内存 VPS 更稳的写法
-
-```bash
-sudo iperf3-tune optimize --direction reverse --server 1.2.3.4 --ssh-host 1.2.3.4 --ssh-user root --ssh-ask-pass --profile aggressive --window-max 32M --time 30 --repeats 3 --yes
-```
-
-### 2Gbps 目标链路
-
-```bash
-sudo iperf3-tune optimize --scan --direction reverse --server 1.2.3.4 --ssh-host 1.2.3.4 --ssh-user root --ssh-ask-pass --bandwidth 2000 --profile aggressive --time 30 --repeats 3 --yes
-```
-
-### 容器或受限环境只调 sysctl
-
-```bash
-sudo iperf3-tune tune --profile aggressive --no-nic-tune --yes
-```
-
-## 参数速查
-
-### 基础参数
-
-| 参数                   | 说明               | 默认       |           |              |
-| -------------------- | ---------------- | -------- | --------- | ------------ |
-| `--server IP`        | iperf3 server 地址 | 空        |           |              |
-| `--port N`           | iperf3 端口        | `5201`   |           |              |
-| `--direction reverse | forward`         | 测试方向     | `reverse` |              |
-| `--time S`           | 每次测试时长           | `30`     |           |              |
-| `--repeats N`        | 重复次数             | `3`      |           |              |
-| `--max-parallel N`   | 最大并发流            | `32`     |           |              |
-| `--profile balanced  | aggressive       | extreme` | 调优档位      | `aggressive` |
-| `--congestion ALG`   | TCP 拥塞算法         | `bbr`    |           |              |
-| `--mss N`            | MSS              | `1448`   |           |              |
-
-### 单流 / 窗口 / CPU
-
-| 参数                   | 说明                         |
-| -------------------- | -------------------------- |
-| `--single`           | 仅测试单流                      |
-| `--window SIZE`      | 手动指定 iperf3 TCP 窗口，如 `64M` |
-| `--window-max SIZE`  | 自动窗口上限，如 `96M`             |
-| `--window-list LIST` | 扫描窗口列表，如 `16M,32M,64M`     |
-| `--bandwidth MBPS`   | 链路带宽提示，单位 Mbit/s           |
-| `--cpu N`            | 本机 CPU 绑核                  |
-| `--cpu-remote N`     | 远端 server CPU 绑核           |
-| `--no-zerocopy`      | 禁用 iperf3 `-Z` 零拷贝         |
-
-### 扫描参数
-
-| 参数                       | 说明         |
-| ------------------------ | ---------- |
-| `--scan`                 | 启用完整扫描     |
-| `--scan-window`          | 扫描 TCP 窗口  |
-| `--scan-congestion`      | 扫描拥塞算法     |
-| `--scan-cpu`             | 扫描 CPU 绑核  |
-| `--congestion-list LIST` | 自定义拥塞算法列表  |
-| `--scan-time S`          | 扫描阶段每点测试时长 |
-| `--scan-repeats N`       | 扫描阶段每点重复次数 |
-| `--target-utilization PCT` | scan 闭环目标 NIC 利用率，默认 85% |
-
-### SSH 参数
-
-| 参数                     | 说明                  |
-| ---------------------- | ------------------- |
-| `--ssh-host HOST`      | 远端 SSH 主机           |
-| `--ssh-user USER`      | 远端 SSH 用户，默认 `root` |
-| `--ssh-port PORT`      | SSH 端口，默认 `22`      |
-| `--ssh-key PATH`       | SSH 私钥路径            |
-| `--ssh-ask-pass`       | 交互式输入 SSH 密码        |
-| `--ssh-pass PASS`      | 命令行明文 SSH 密码，不推荐    |
-| `--ssh-pass-file FILE` | 从文件读取 SSH 密码        |
-
-### 安全 / 运维参数
-
-| 参数                     | 说明                    |
-| ---------------------- | --------------------- |
-| `--dry-run`            | 预演，不实际修改系统            |
-| `--yes`                | 自动确认修改                |
-| `--auto-install`       | 允许自动安装缺失依赖            |
-| `--no-auto-install`    | 禁止自动安装缺失依赖            |
-| `--no-nic-tune`        | 不修改网卡硬件，只调 sysctl     |
-| `--enable-lro`         | 显式启用 LRO              |
-| `--no-stop-irqbalance` | 不停止 irqbalance        |
-| `--json`               | 输出 JSON               |
-| `--verbose`            | 输出更多日志                |
-| `--detach`             | 后台运行 bench / optimize |
-
-## 文件位置
-
-```text
-/etc/iperf3-tune/                 配置目录
-/var/lib/iperf3-tune/             状态目录、备份、进度文件
-/var/log/iperf3-tune/             日志目录
-/etc/sysctl.d/99-iperf3-tune.conf sysctl 调优配置
-/usr/local/sbin/iperf3-tune       主脚本
-/usr/local/sbin/iperf3-tuned      定时任务 / 金丝雀脚本
-```
-
-## 回退说明
-
-`rollback` 会尽量恢复脚本修改过的内容，包括：
-
-* sysctl 备份；
-* 网卡 offload；
-* ring buffer；
-* RPS/XPS；
-* IRQ 亲和；
-* MTU；
-* irqbalance 状态；
-* 远端调优状态。
-
-执行：
-
-```bash
-sudo iperf3-tune rollback --yes
-```
-
-带远端：
-
-```bash
-sudo iperf3-tune rollback --ssh-host 1.2.3.4 --ssh-user root --ssh-ask-pass --yes
-```
-
-## 常见问题
-
-### 1. `未知选项: --scan`
-
-说明当前执行到的 `iperf3-tune` 不是新版，或者 PATH 指向旧脚本。
-
-检查：
-
-```bash
-type -a iperf3-tune
-which -a iperf3-tune
-iperf3-tune --version
-/usr/local/sbin/iperf3-tune --version
-```
-
-干净重装：
-
-```bash
-cd ~ && rm -rf ~/iperf3 && sudo rm -f /usr/local/sbin/iperf3-tune /usr/local/sbin/iperf3-tune.sh /usr/local/sbin/iperf3-tuned && git clone --depth=1 --branch main https://github.com/lucifer988/iperf3.git && cd ~/iperf3 && sudo bash install.sh && hash -r && /usr/local/sbin/iperf3-tune --version && /usr/local/sbin/iperf3-tune --help | grep -E -- "--scan|--ssh-ask-pass|--auto-install"
-```
-
-### 2. `--ssh-ask-pass` 密码填在哪里？
-
-不用写在命令里。保留：
-
-```bash
---ssh-ask-pass
-```
-
-运行后终端会提示输入 SSH 密码。
-
-如果看到：
-
-```text
-[sudo] password for xxx:
-```
-
-这是本机 sudo 密码。
-
-如果看到：
-
-```text
-SSH password:
-```
-
-这才是远端 SSH 密码。
-
-### 3. SSH 密码模式失败
-
-确认远端允许密码登录：
-
-```bash
-ssh -p 22 root@$SERVER_IP
-```
-
-确认本机安装了 `sshpass`：
-
-```bash
-command -v sshpass
-```
-
-Debian / Ubuntu 安装：
-
-```bash
-sudo apt-get install -y sshpass
-```
-
-或者运行时加：
-
-```bash
---auto-install
-```
-
-### 4. iperf3 连接失败
-
-检查远端端口：
-
-```bash
-ss -lntp | grep 5201
-```
-
-手动启动远端 server：
+在对端安装 iperf3 并启动服务，只允许测试客户端访问该端口。测试后按 Ctrl+C 停止。以下命令使用默认 TCP 5201。
 
 ```bash
 iperf3 -s -p 5201
 ```
 
-检查防火墙 / 安全组是否放行 TCP 5201。
-
-### 5. 容器里提示 sysctl 写入失败
-
-这通常说明容器没有足够权限。建议在宿主机执行，或给容器增加相关权限，例如：
-
-```text
---privileged
-CAP_NET_ADMIN
-```
-
-### 6. 装完还是旧版本
-
-清理旧路径并重新 hash：
+在本机解压本次下载的压缩包并进入 `iperf3-tune-3.1.0` 目录。不要从原仓库重新拉取来覆盖本包。直接测速需要 Bash、Python 3.8+、jq、iperf3 及常用 Linux 工具。ping 不可用时可继续使用自动窗口。以 Debian / Ubuntu 为例，缺少依赖时可安装。
 
 ```bash
-sudo rm -f /usr/local/sbin/iperf3-tune /usr/local/sbin/iperf3-tune.sh /usr/local/sbin/iperf3-tuned
-
-hash -r
-type -a iperf3-tune
+sudo apt-get update
+sudo apt-get install -y python3 jq iperf3 iproute2 iputils-ping
+bash ./iperf3-tune.sh --version
+bash ./iperf3-tune.sh selftest
 ```
 
-然后重新安装：
+脚本和 `iperf3_bench.py` 要在同一目录。也可运行 `sudo bash install.sh` 安装全部依赖和命令。安装器会尝试加载 BBR 模块，不启动定时任务。安装后可用 `iperf3-tune` 代替 `bash ./iperf3-tune.sh`。
+
+## 2. 先测实际线路
+
+**费用与业务影响**　测试会竞争带宽。1 Gbit/s 持续满速 1 分钟约传输 7.5 GB，一次完整扫描可能消耗数十 GB。`--bandwidth` 是验收参照值，不限制总流量。请确认对端和计费额度允许，避免业务敏感时段长时间满载。
+
+把示例地址替换为实际对端。以 1000 Mbps 下行作为示例。若 VPS 网卡标称 10 Gbps、实际套餐 1000 Mbps，应填 1000。默认 `reverse` 由对端发、本机收。
 
 ```bash
-cd ~/iperf3
-git pull
-sudo bash install.sh
-hash -r
-/usr/local/sbin/iperf3-tune --version
+SERVER=192.0.2.10
+DOWN=1000
+bash ./iperf3-tune.sh bench --peak --server "$SERVER" --bandwidth "$DOWN" --dry-run
 ```
 
-## 生产环境建议
-
-生产机器上建议先这样跑：
+平峰时执行一次，生成单独的基准记录。
 
 ```bash
-sudo iperf3-tune tune --profile aggressive --dry-run
+bash ./iperf3-tune.sh bench --peak --server "$SERVER" --bandwidth "$DOWN" \
+  --direction reverse --json > normal.json
 ```
 
-确认影响项后，再正式执行：
+晚高峰在同一台客户端、同一网络、同一对端上执行。若更换了终端，请重新设置 SERVER 和 DOWN。没有平峰数据时可以省去 `--baseline normal.json`，此时只能判断当前时段。
 
 ```bash
-sudo iperf3-tune tune --profile aggressive --yes
+bash ./iperf3-tune.sh bench --peak --server "$SERVER" --bandwidth "$DOWN" \
+  --direction reverse --baseline normal.json --json > evening.json
+echo "验收退出码 $?"
+jq '{status, single: .single.verdict, multi: .multi.verdict,
+     single_reasons: .single.reasons, multi_reasons: .multi.reasons}' evening.json
 ```
 
-对业务敏感的机器，可以降低影响：
+上行需另测，按实际上行容量填写，例如 100 Mbps。两次报告分别保存，不能和下行报告混用。
 
 ```bash
-sudo iperf3-tune tune --profile balanced --no-nic-tune --yes
+UP=100
+bash ./iperf3-tune.sh bench --peak --server "$SERVER" --direction forward \
+  --bandwidth "$UP" --json > normal-up.json
+# 到上行晚高峰后再运行下一条
+bash ./iperf3-tune.sh bench --peak --server "$SERVER" --direction forward \
+  --bandwidth "$UP" --baseline normal-up.json --json > evening-up.json
 ```
 
-## 推荐排障顺序
+首次可用 `--max-parallel 4 --scan-time 3 --time 10 --repeats 3` 缩短测试。正式验证建议使用默认时长。不要把 `--baseline` 输入文件和 `>` 输出文件设为同一文件，否则 shell 会先清空文件。
 
-遇到问题时按这个顺序查：
+## 3. 验收标准
+
+以下是本包的可调起点。没有自动识别晚高峰的时钟，测试时段由操作者选择。建议至少比较几个不同晚上的记录并留意异常低值。每次保存新的文件名。
+
+| 指标 | 默认门槛 | 参数 |
+| --- | --- | --- |
+| 单流接收吞吐中位数 | 实际容量的 80% | `--single-target 80` |
+| 多流接收总吞吐中位数 | 实际容量的 90% | `--target-utilization 90` |
+| 每组最差一次估算重传率 | ≤ 0.1% | `--retrans-threshold 0.1` |
+| 每组稳定度 | ≥ 85% | `--min-stability 85` |
+| 与平峰同类结果相比的吞吐保留率 | ≥ 85%，有基准时检查 | `--min-retention 85` |
+| 正式测次 | 每组默认 30 秒 × 3，另有 2 秒预热 | `--time 30 --repeats 3` |
+
+- 重传率按 `100 × 发送端重传次数 / ceil(发送字节数 / MSS)` 估算，采用发送端汇总值，汇总字段缺失时只接受完整的分流数据。默认 MSS 为 1448 字节，可用 `--mss` 指定数据路径的实际值。该值不等于链路丢包率。隧道、不同 MTU 或回环可能有较大估算偏差。
+- 稳定度取每轮平均接收吞吐和每轮秒级吞吐第 10 百分位中最低的值，除以各轮平均接收吞吐的中位数，再乘 100。忽略预热、短尾和异常长度的间隔。下行的秒级数据来自接收端，上行的秒级数据来自发送端，最终速度始终取接收端。
+- 平峰比较按单流对单流、多流对多流，允许不同的优选并发数。核对对端、端口、方向、容量、并发上限、MSS、正式时长和次数。基准各组需要至少 3 次成功、通过稳定度及重传检查。建议两次保持其他扫描设置相同。
+- 默认同时验证两组。`--single` 或 `--max-parallel 1` 只验证单流。缺少真实容量、重传或有效间隔时不能通过验收。测量工具判断的是本轮采样，结果不能外推到整晚。
+
+| 退出码 | peak 报告 status | 含义 |
+| --- | --- | --- |
+| 0 | passed | 所要求的组均通过 |
+| 1 | failed | 测试失败，例如所需组无成功样本。配置错误也会在启动前报错 |
+| 2 | unmet | 有明确未达标项，查看各组 reasons |
+| 3 | inconclusive | 缺少足够的有效数据，不能判为通过 |
+
+普通 `bench` 保留原先的成功语义，`ok` 只表示获取到测速结果。
+
+## 4. 调优原理和复用结果
+
+1. 用无额外参数的单流短测确认连通性。peak 分别筛选 1、2、4、8 流，即使单流已达标也继续多流。`--max-parallel` 接受 1 到 32 之间的整数，非 2 的幂也会测到上限。
+2. 对每档流数先测系统默认算法，再用 iperf3 `-C` 尝试 BBR、CUBIC 或 `--congestion-list` 指定的候选。显式请求的算法必须与发送端报告一致，否则丢弃该候选。该步骤不切换系统全局算法。窗口比较包含内核自动调节，已知 RTT 时再按每流带宽时延积估算。固定窗口会受本地内核、可用内存、真实流数及 `--window-max` 约束。对端不接受的配置会记录失败。
+3. 单流可用 `--scan-cpu` 增加绑核对照。默认 peak 不绑核，多流不会被统一钉在同一核心。`--scan` 还会加测多个窗口，增加时间和流量。`--scan-time` 默认 10 秒，`--scan-repeats` 默认 1。
+4. 若不限速时重传或波动过大且没有合格方案，尝试按实测速度与容量较小值的 97%、92%、85% 控制总速率，按流数均分给 `-b`，质量恢复就停止降速。`--no-pacing` 关闭此项。限速后仍需通过原速度目标。仅正式测量出现拥塞时，最多追加一次对照复测，避免无限压测。
+5. 优先采用质量和速度均过线的结果，同档按吞吐、重传和稳定度评分。多流组选择一个优选并发数做完整复测。报告保留筛选记录和复测记录。只通过选中的多流档位不能证明每个并发数都达标。
+
+查看正式测量使用的参数和实测值。
 
 ```bash
-iperf3-tune --version
-type -a iperf3-tune
-iperf3-tune selftest
-iperf3-tune --help | grep -E -- "--scan|--ssh-ask-pass|--auto-install"
-
-sudo iperf3-tune detect
-ssh -p 22 root@$SERVER_IP
-iperf3 -c "$SERVER_IP" -p 5201 -R -t 5
+jq '.single,.multi | select(.!=null) |
+  {streams, bandwidth_mbps, worst_retrans_pct, stability_pct, retention_pct,
+   effective_congestion, settings, verdict, reasons, argv}' evening.json
 ```
 
-确认基础连通后，再跑完整优化：
+`.single` 和 `.multi` 是两组结论，`.best` 仅供兼容。`.trials` 为筛选结果，`.all` 为所有正式测试，`.runs` 保留各轮统计。`.argv` 可用于复现单次命令。限速、窗口、零拷贝和绑核只影响本次 iperf3 连接，不会改变其他业务的发送策略。若两组选出不同算法，应验证业务实际使用的默认算法。可用 `--congestion-list` 只列出当前默认算法，并加 `--no-pacing --no-zerocopy` 作对照。
+
+## 5. 可选的主机系统调优
+
+先在受控主机上预演，确认后才应用。建议先保留原始测速数据。若已经在用旧档位，请先回退再切换，避免旧参数继续影响结果。
 
 ```bash
-sudo iperf3-tune optimize --scan --auto-install --direction reverse --server "$SERVER_IP" --port 5201 --ssh-host "$SERVER_IP" --ssh-user root --ssh-port 22 --ssh-ask-pass --profile aggressive --time 30 --repeats 3 --yes
+sudo bash ./iperf3-tune.sh tune --peak --dry-run
+sudo bash ./iperf3-tune.sh tune --peak
 ```
+
+如需回退，执行 `sudo bash ./iperf3-tune.sh rollback`。peak 保留原有 TCP 缓冲初值和全局内存水位，适度提高自动调节上限，默认优先使用本机已加载的 BBR。未加载则保留当前算法。可通过 `--congestion cubic` 显式选择。尝试设置默认 fq，不替换已有网卡队列，不改 MTU、IRQ、网卡卸载、ECN 或反向路径过滤。新的默认算法主要影响新建连接。写入前备份，读回校验失败时尝试恢复本次之前的值。重复调优保留第一份回退基线。
+
+`optimize --peak` 按检测、应用系统档位、可选远端同步、测速的顺序执行。它不会将某个短测胜出的算法强制写成整个系统的默认值。**测速未达标不会自动撤销已成功应用的主机配置**，需要时使用 `rollback`。如只想测量，使用 `bench`。
+
+```bash
+sudo bash ./iperf3-tune.sh optimize --peak --server "$SERVER" --bandwidth "$DOWN" --dry-run
+```
+
+确认有权管理两端后，才考虑在 `optimize` 增加 `--ssh-host "$SERVER" --ssh-user root --ssh-key "$HOME/.ssh/id_rsa"`。这会经 SSH 尝试安装远端缺失依赖、修改远端系统参数并按需启动临时服务。远端回退需对 `rollback` 提供对应 SSH 参数。优先使用密钥，其他方式见 `--help`。仅运行测试时不需要 SSH。反向测试中对端才是发送方，仅改本机无法控制对端业务使用的拥塞算法。
+
+## 6. 其他命令及验证
+
+- `detect` 检查主机和网卡。`status` 查看最近结果。`--detach`、`watch`、`tail`、`stop` 用于后台任务。
+- 默认系统档位仍为 `aggressive`。旧版 `balanced`、`aggressive`、`extreme` 的系统影响和 peak 不同。旧版极限档会改反向路径过滤及大缓冲，不建议为了晚高峰直接启用。
+- 普通用户状态默认在 `~/.local/state/iperf3-tune/`，遵循 `XDG_STATE_HOME`。root 默认状态在 `/var/lib/iperf3-tune/`，配置在 `/etc/iperf3-tune/`，日志在 `/var/log/iperf3-tune/`，系统参数文件为 `/etc/sysctl.d/99-iperf3-tune.conf`。最近一次报告会覆盖 `state.json`，请单独保留平峰和晚高峰文件。
+- 原有 `iperf3-tuned` 支持 systemd 的 `init`、`install`、`run`、`canary`、`status` 和 `uninstall`。安装主程序不会自动启用。peak 的金丝雀只短测一次上次选出的配置，不能代替正式验收，也不会据一次波动自动回退。配置中可能保存 SSH 密码，请优先使用密钥。
+- `sudo bash uninstall.sh` 会尝试回退并移除已安装的脚本，保留日志和状态目录。
+
+```bash
+# 离线测试，模拟 iperf3 输出和 sysctl，无需 root
+python3 -B -m unittest discover -s tests -v
+
+# 可选的原生 iperf3 双向兼容性测试，只在本机回环上跑，缺少依赖时返回 77
+bash tests/real_iperf3.sh
+```
+
+参考 [ESnet iperf3 参数说明](https://software.es.net/iperf/invoking.html) 与 [多线程版本说明](https://software.es.net/iperf/faq.html)。
