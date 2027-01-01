@@ -1,362 +1,195 @@
+# iperf3-tune 3.2.0
 
-# iperf3-tune
+想知道两台 Linux 机器之间能跑多快，选 **1**。想让脚本对比两台机器的 TCP 参数，把表现最好的一组留下，选 **4**。
 
-Linux 网络测速与 TCP 调优工具。可以测 VPS 的上传、下载、单连接速度和多连接总速度，也可以对比平峰与晚高峰的线路表现。
+**没跑到目标速度，也会保留实测最好的可用配置。** 最后看两行结果。比如看到「线路验收 未达标」和「配置处理 applied」，说明本轮有指标低于目标，但脚本已经把选中的参数写进系统并读回核实了。
 
-当前版本：**3.1.0**
+## 1. 先分清两台机器
 
-只想测速，不需要修改系统参数，也不需要配置 SSH。想尝试提速，再使用调优功能。
+- **A 是客户端**，你在这里安装、输入命令、看结果。
+- **B 是测速服务端**。从 A 下载时，B 负责发数据。想调整 B 的发送算法，需要 B 的 SSH 管理权限。
+- 只在你有权测试的机器间运行。云安全组和防火墙只允许 A 的来源 IP 访问 B 的 TCP 5201。SSH 用你平常的管理端口。
 
-## 1. 准备两台机器
+测速会占用线路。千兆持续跑满一分钟约传输 7.5 GB。调优会试改系统参数，可能影响同机其他业务。先保留云控制台等应急登录方式，尽量选业务低峰。
 
-下面以 Debian / Ubuntu 为例。
+## 2. 在 B 启动测速服务
 
-- A：客户端，也就是你想测试网速的机器。
-- B：服务端，作为测速对端，只需要安装 iperf3。
-
-所有测速命令都在 A 上执行。下载是 B → A，上传是 A → B。
-
-只测试自己管理或获得授权的服务器。测速会占用带宽，千兆跑满一分钟约消耗 7.5 GB 流量。
-
-## 2. 服务端安装（B）
-
-登录 B，执行：
+以下命令按 Debian / Ubuntu 的 **root 终端**写。普通账号可先执行 `sudo -i`。
 
 ```bash
-sudo apt-get update
-sudo apt-get install -y iperf3
+apt-get update && apt-get install -y iperf3
+```
+
+如果安装过程问要不要常驻运行，临时测试选 No。已经有服务在 5201 监听就直接到下一步。否则运行
+
+```bash
 iperf3 -s -p 5201
 ```
 
-看到 `Server listening on 5201` 就可以了。保持终端打开，不要退出。
+看到 `Server listening on 5201`，保持这个窗口开着。别加 `-1`，脚本要连很多次。测完后在这个窗口按 Ctrl+C 结束。双端模式也能按需临时启动 B 的服务，结束时尝试清理自己启动的进程。
 
-如果是云服务器，在安全组和系统防火墙中允许 A 的 IP 访问 B 的 TCP 5201 端口。不要对所有公网来源开放测速服务。
+## 3. 在 A 安装或从旧版升级
 
-如果已经有 iperf3 在 5201 监听，直接使用即可，不必重复启动。
+把收到的 **iperf3-tune-3.2.0.zip** 上传到 A 的 `/root/`。如果以前启用过定时调优，先停用旧任务，确认没有正在运行的测速，并备份 `/etc/iperf3-tune` 和 `/var/lib/iperf3-tune`。升级不需要先卸载。
 
-## 3. 客户端安装或升级（A）
-
-以下命令在客户端执行。无论以前有没有安装过，都可以使用这套流程。每次下载到新的目录，不覆盖旧源码。任何一步失败，后续安装都不会执行。
+在 **A 的 root 终端**把这一整段复制进去。每一步成功才会继续。解压用新目录，保留以前的源码。
 
 ```bash
-sudo apt-get update &&
-sudo apt-get install -y git &&
-NEW_DIR=$(mktemp -d "$HOME/iperf3-new.XXXXXXXX") &&
-git clone --depth 1 https://github.com/lucifer988/iperf3.git "$NEW_DIR" &&
-cd "$NEW_DIR" &&
-test "$(bash ./iperf3-tune.sh --version)" = "3.1.0" &&
-sudo bash ./install.sh &&
-test "$(/usr/local/sbin/iperf3-tune --version)" = "3.1.0" &&
-/usr/local/sbin/iperf3-tune selftest
+apt-get update &&
+apt-get install -y unzip &&
+work=$(mktemp -d /root/iperf3-3.2.0.XXXXXXXX) &&
+unzip -q /root/iperf3-tune-3.2.0.zip -d "$work" &&
+cd "$work/iperf3-tune-3.2.0" &&
+sha256sum -c SHA256SUMS &&
+test "$(bash ./iperf3-tune.sh --version)" = 3.2.0 &&
+bash ./install.sh &&
+test "$(/usr/local/sbin/iperf3-tune --version)" = 3.2.0 &&
+/usr/local/sbin/iperf3-tune selftest &&
+pwd
 ```
 
-最后应看到 3.1.0 的自检全部通过。如果失败，不要继续测速。检查终端报错和 `/usr/local/sbin/iperf3-tune --version`。
+看到 `3.2.0` 和 `自检全部通过` 再继续。记下最后一行目录，卸载时会用到。安装会补依赖、尝试加载 BBR 模块，不会立即开始调优。
 
-已有定时调优任务的用户，应先停用旧任务并备份配置和状态目录，再升级。安装器会安装依赖、尝试加载 BBR 模块，但不会自动开启定时任务或应用调优档位。
+已经完整解压的人，进入含 `install.sh` 的新版目录，运行 `bash ./install.sh && /usr/local/sbin/iperf3-tune --version` 即可。只下载源码，系统命令仍是旧版。
 
-以下统一使用安装后的完整命令路径，避免误调用旧版本。示例中的 `192.0.2.10` 是占位地址，每条命令都要换成自己的测速服务器 IP。5201 是测速端口，1000 是示例套餐带宽（Mbps），按实际情况修改。无需设置 Shell 变量。
-
-## 4. 开始测速
-
-### 下载测速
+**B 用 SSH 密码登录**时，在 A 额外执行
 
 ```bash
-/usr/local/sbin/iperf3-tune bench --server 192.0.2.10 --port 5201 --single --time 10 --repeats 1
+apt-get install -y sshpass
 ```
 
-### 上传测速
+使用密钥且远端不需要输入 sudo 密码时，可以跳过这条。
+
+## 4. 在 A 打开向导
 
 ```bash
-/usr/local/sbin/iperf3-tune bench --server 192.0.2.10 --port 5201 --direction forward --single --time 10 --repeats 1
+/usr/local/sbin/iperf3-tune wizard
 ```
 
-看终端末尾的“正式结果”。800 Mbps 约等于 100 MB/s。测试还包含探测和预热，实际用时超过 10 秒。
-
-## 5. 单流和多流一起测
-
-下行验收（假设下行 1000 Mbps）：
-
-```bash
-/usr/local/sbin/iperf3-tune bench --peak --server 192.0.2.10 --port 5201 --bandwidth 1000 --json > down.json
-```
-
-上行验收（假设上行 100 Mbps）：
-
-```bash
-/usr/local/sbin/iperf3-tune bench --peak --server 192.0.2.10 --port 5201 --direction forward --bandwidth 100 --json > up.json
-```
-
-默认分别筛选单流和多流，多流候选为 2、4、8 流，每组正式测 3 次，每次 30 秒。筛选和重试另计。
-
-`bench --peak` 不修改系统参数，也不会等待晚高峰。`--bandwidth` 是验收目标，不是限速参数。
-
-流量有限时，可在 `--json` 前增加 `--max-parallel 4 --scan-time 3 --time 10 --repeats 3`。
-
-## 6. 怎么看测速结果
-
-查看下行报告：
-
-```bash
-jq '{status, error, single: (.single | {bandwidth_mbps, worst_retrans_pct, stability_pct, verdict, reasons}), multi: (.multi | {streams, bandwidth_mbps, worst_retrans_pct, stability_pct, verdict, reasons})}' down.json
-```
-
-上行把文件名换成 `up.json`。
-
-| status | 含义 |
-| --- | --- |
-| passed | 达标 |
-| unmet | 有指标未达标 |
-| failed | 探测失败或缺少必测组的成功结果 |
-| inconclusive | 数据不足，无法确认达标 |
-
-默认验收标准：
-
-| 指标 | 要求 | 千兆线路举例 |
+| 选项 | 适合什么情况 | 会改哪些系统参数 |
 | --- | --- | --- |
-| 单流速度 | ≥ 套餐带宽的 80% | ≥ 800 Mbps |
-| 多流总速度 | ≥ 套餐带宽的 90% | ≥ 900 Mbps |
-| 最差一轮估算重传率 | ≤ 0.1% | ≤ 0.1% |
-| 稳定度 | ≥ 85% | ≥ 85% |
+| 1 | 下载或上传短测，一条连接 | 只测速 |
+| 2 | 检查单流和多流能否达到套餐带宽 | 只测速 |
+| 3 | 只能管理 A | 只调 A |
+| **4** | **能管理两台机器，想自动比较后保留最佳设置** | **调 A 和 B** |
+| 5 | 看最近一次报告和本机当前算法 | 只查看 |
+| 6 / 7 | 恢复备份 | 6 恢复 A，7 恢复 A 和 B |
+| 0 | 退出 | 无 |
 
-例如单流 760 Mbps、多流 945 Mbps，即使多流很快，整体仍未达标。不要只看最快的一组。
+### 选 4 后怎么填
 
-重传率是根据 TCP 发送端统计估算的，不等于网络丢包率。普通 `bench` 的 `ok` 仅表示测量成功，并不代表线路达标。
+先用平时的 SSH 方式登录 B，核对主机指纹和账号权限。不要为了测速打开原本禁用的 root 密码登录。
 
-## 7. 对比平峰和晚高峰
+| 屏幕提示 | 输入什么 |
+| --- | --- |
+| B 的测速 IP 或域名 | B 的实际地址，只填 IP 或域名，不带端口 |
+| iperf3 端口 | 默认 5201，直接回车 |
+| 方向 | 1 测 A 下载，2 测 A 上传。每次只优化一个方向 |
+| 套餐带宽 | 例如 1000，按这个方向的实际 Mbps 填。不要照抄网卡的标称速率 |
+| 测速预算 | 回车使用 65536 MiB，即 64 GiB。按流量收费时按需调小 |
+| SSH 地址 | 同一地址直接回车。使用独立管理地址时填 B 的管理地址 |
+| SSH 用户、端口 | 默认 root 和 22，改成你平时使用的值 |
+| 登录方式 | 1 输入密码，2 填 A 上的私钥绝对路径。非 root 账号要能使用 sudo |
+| 先只预演 | 回车看修改范围。预演不登录 B，不发测速流量 |
+| 进入正式调优 | 输入 y，再按提示输入密码。密码不回显。读完影响说明后输入 y 确认 |
 
-平峰时在 A 上执行：
+如果你选了 4，但 SSH 连不上，脚本会停下来提示。想仅调 A，重新打开向导选 3。没有 SSH 时，测下载只能调整 A 的接收参数。
 
-```bash
-/usr/local/sbin/iperf3-tune bench --peak --server 192.0.2.10 --port 5201 --bandwidth 1000 --json > normal.json
-```
+## 5. 调完看哪里
 
-晚高峰时再执行：
+原配置先参加一次正式测速。随后程序临时应用候选参数，在每台获授权的主机上读回核对，用新建的 TCP 连接复测。默认最多试 3 组新参数。预算允许时会额外复核领先的新方案，速度掉下来会重新排名。
 
-```bash
-/usr/local/sbin/iperf3-tune bench --peak --server 192.0.2.10 --port 5201 --bandwidth 1000 --baseline normal.json --json > evening.json
-```
+先看「配置处理」，再看「线路验收」。
 
-查看结果：
+| 配置处理 | 实际发生了什么 |
+| --- | --- |
+| `applied` | 已写入最佳可用系统参数，并核对运行值和持久文件 |
+| `kept_original` | 调优前的配置得分最高或并列，已恢复原值，保留原文件 |
+| `no_valid_result` | 没取得能确认的正式结果，已恢复试用前的配置 |
+| `error` | 探测、写入或核对时出错。先看错误信息，如有未恢复提示按第 7 节处理 |
 
-```bash
-jq '.status, ((.single, .multi) | select(. != null) | {streams, bandwidth_mbps, retention_pct, verdict, reasons})' evening.json
-```
-
-`retention_pct` 是晚高峰相对于平峰的速度保留率，默认要求至少 85%。例如平峰 950 Mbps、晚高峰 760 Mbps，保留率就是 80%。
-
-两次必须使用相同服务器、端口、方向、容量和正式测试参数。基准报告的每个必测组至少有 3 次成功测量、正速度且 `quality_ok: true`。不要把输出重定向到基准文件本身。
-
-测上行时，两条命令都加 `--direction forward`，将 `1000` 换成 `100`，并使用另一组报告文件名。
-
-## 8. 网络调优：单端还是双端？
-
-只想测速就跳过本节。调优会修改系统网络参数，先保存调优前报告，保留应急控制台。
-
-| 方式 | 修改哪台机器 | 需要 SSH 登录对端吗 |
+| 线路验收 | 退出码 | 含义 |
 | --- | --- | --- |
-| 单端 | A | 不需要 |
-| 双端 | A 和 B | 需要 |
+| `passed` | 0 | 本次要求的组都达标 |
+| `unmet` | 2 | 有指标未达标，仍会选优 |
+| `inconclusive` | 3 | 缺少容量、样本或统计值，不能确认达标 |
+| `failed` | 1 | 测试或配置处理遇到错误。仅部分组有有效数据时，仍可能根据有效组择优 |
 
-下载时 B 是发送端，上传时 A 是发送端。如果两台机器都由你管理，可以选择双端调优。两种方式任选一种，不需要先做单端再做双端。
+默认要求单流达到带宽的 80%，多流总速度达到 90%，稳定度至少 85%，最差一轮的估算重传率不超过 0.1%。例如 1000 Mbps 的线路，单流需达到 800 Mbps，多流需达到 900 Mbps。测速重传率不能直接当作实际丢包率。
 
-### A. 双端调优（SSH 密码登录）
+**怎么选最好的一组**　先看是否通过整体验收，再看有效组数和完整统计。条件相同时，速度越快、重传越低、越稳定，得分越高。单流和多流共同决定一套系统配置。没有合格组时依然按这套顺序选。只有短测成绩、实际发送算法与申请值不符等情况不能作为写入依据。
 
-在客户端 A 安装密码登录依赖：
+**哪些设置会留下**　脚本按方向比较发送端默认拥塞控制、TCP 自动缓冲上限等内核参数。新方案胜出时写到相应主机的 `/etc/sysctl.d/99-iperf3-tune.conf`。已有连接可能要重新建立才会使用新的默认算法。流数、固定窗口、绑核、每条连接的限速属于应用选项，不会给整台机器套上测速限速，也不会自动把单连接变成 8 条。
+
+### 查看最终选择和每一轮成绩
+
+在 A 上执行
 
 ```bash
-sudo apt-get install -y sshpass
+/usr/local/sbin/iperf3-tune status
+jq '{status, deployment, error}' /var/lib/iperf3-tune/state.json
 ```
 
-以下假设 B 的 SSH 用户为 root，SSH 端口为 22，测速端口为 5201。替换示例 IP 和实际带宽。先通过正常 SSH 登录核实对端主机身份，确保有权限管理 B。
-
-先预演：
+每轮的单流、多流、评分和是否参与最终排名
 
 ```bash
-sudo /usr/local/sbin/iperf3-tune optimize --peak \
+jq '.optimization.rounds[]? | {name, cc, score, eligible, status,
+  single_Mbps: .single.bandwidth_mbps, multi_Mbps: .multi.bandwidth_mbps,
+  single_retrans_pct: .single.worst_retrans_pct,
+  multi_retrans_pct: .multi.worst_retrans_pct, mismatch}' /var/lib/iperf3-tune/state.json
+```
+
+下一次测速会覆盖 `state.json`。最近一次成功完成择优的报告单独保存在 `/var/lib/iperf3-tune/best-system.json`，普通测速不会覆盖。报告记录当时的状态，执行回退后请在相应机器上核对当前值。
+
+```bash
+sysctl net.ipv4.tcp_congestion_control net.ipv4.tcp_rmem net.ipv4.tcp_wmem
+```
+
+## 6. 直接用命令调两端
+
+已用向导选 4 就不必再跑。把下面两处 `192.0.2.10` 都换成 B 的地址，带宽、账号和端口按实际填写。整段是预演。
+
+```bash
+/usr/local/sbin/iperf3-tune optimize --peak \
   --server 192.0.2.10 --port 5201 --bandwidth 1000 \
-  --ssh-host 192.0.2.10 --ssh-user root --ssh-port 22 \
-  --ssh-ask-pass --dry-run
+  --ssh-host 192.0.2.10 --ssh-user root --ssh-port 22 --ssh-ask-pass \
+  --time 10 --scan-time 4 --repeats 3 --max-rounds 3 \
+  --max-seconds 1200 --budget-mib 65536 --dry-run
 ```
 
-预演不验证 SSH 是否可登录。确认修改范围后正式执行：
+正式运行去掉最后的 `--dry-run`。密钥登录把 `--ssh-ask-pass` 换成 `--ssh-key /root/.ssh/id_ed25519` 并填写实际路径。需要单独的远端 sudo 密码时加 `--sudo-ask-pass`。测上传加 `--direction forward`，带宽改为上行容量。
+
+- 向导使用以上时长和预算。直接使用 `optimize --peak` 且不指定这些参数时，每次正式采样 30 秒，默认 3 次，时间预算 1800 秒，流量预算 131072 MiB。
+- 预算按每次测量估算，含预热，不能保证账单上限。剩余额度不足时，程序停止发起新测速，用已经完整测完的组择优。预算过小可能只够测原配置。SSH 准备、写入和恢复还需要时间。
+- `--single` 只按单流排名。只想测速时用 `bench`。单独执行 `tune` 会直接应用指定档位，不参与对比。3.2.0 中 `optimize` 默认使用 `peak`。显式指定其他档位时仍沿用旧版固定调优流程。
+
+## 7. 想恢复原状
+
+**正常跑完后要撤销**，先停用已有的定时调优，再打开向导选 6 或 7。回退会恢复首次保存的备份，连续调优多次也不会逐次撤销。升级前已经调过 3.1.0 的用户，备份可能早于这次升级。
+
+**断电或强制终止后出现未完成试用提示**，确认两端都没有正在运行的任务，再在 A 上执行下列命令。仅调本机时只执行第一条。双端调优时只执行第二条，换成实际 SSH 参数。
 
 ```bash
-sudo /usr/local/sbin/iperf3-tune optimize --peak \
-  --server 192.0.2.10 --port 5201 --bandwidth 1000 \
-  --ssh-host 192.0.2.10 --ssh-user root --ssh-port 22 \
-  --ssh-ask-pass
+/usr/local/sbin/iperf3-tune recover
 ```
-
-根据提示输入 B 的 SSH 密码（输入时不显示字符），阅读影响清单并确认。脚本会尝试上传远端调优脚本、补装依赖、调优 B，并在需要时临时启动 iperf3。远端同步失败时，本机仍可能继续测速，务必检查终端警告和 `/var/log/iperf3-tune/remote-tune.*.log`。
-
-### B. 双端调优（SSH 密钥登录）
-
-如果 B 禁止 root 密码登录，使用已有授权的 SSH 账号和密钥，不要为此放宽服务器登录策略。
 
 ```bash
-sudo /usr/local/sbin/iperf3-tune optimize --peak \
-  --server 192.0.2.10 --port 5201 --bandwidth 1000 \
-  --ssh-host 192.0.2.10 --ssh-user root --ssh-port 22 \
-  --ssh-key /root/.ssh/id_ed25519
+/usr/local/sbin/iperf3-tune recover --ssh-host 192.0.2.10 --ssh-user root --ssh-port 22 --ssh-ask-pass
 ```
 
-先在命令末尾加 `--dry-run` 预演。密钥路径和用户名按实际情况替换。非 root 账号需要远端 sudo 权限；需要 sudo 密码时加 `--sudo-ask-pass`。
+`recover` 恢复中断前的本轮快照。若 SSH 一直不可用，可在 B 的 root 终端运行 `bash /var/lib/iperf3-tune/adaptive-tune.sh recover`。跨主机断网可能导致两端状态不同，务必分别核对。不要手动删除 `adaptive.pending.json`。
 
-### C. 只调优本机
+**卸载**时先确认两端回退完成，再到 A 的解压目录执行 `bash ./uninstall.sh`。卸载只处理本机，依赖、状态和日志目录会保留。
 
-没有 B 的 SSH 权限时使用此方式。
+## 常见问题
 
-```bash
-sudo /usr/local/sbin/iperf3-tune tune --peak --dry-run
-sudo /usr/local/sbin/iperf3-tune tune --peak
-```
-
-或者调优本机后立即测速：
-
-```bash
-sudo /usr/local/sbin/iperf3-tune optimize --peak --server 192.0.2.10 --port 5201 --bandwidth 1000
-```
-
-出现“未提供 --ssh-host, 跳过远端同步”属于正常提示，表示只调 A。如果本来想双端调优，请使用 A 或 B 方式。`--server` 不等于 `--ssh-host`，脚本不会主动询问远端地址。
-
-### 调优档位
-
-| 档位 | 说明 |
+| 现象 | 处理方法 |
 | --- | --- |
-| peak | 建议先用；按内存设置缓冲区，尝试 BBR 和 fq，不调整网卡硬件 |
-| balanced | 64 MiB 缓冲上限，默认尝试网卡调优 |
-| aggressive | 256 MiB 缓冲上限，进一步调整网络参数 |
-| extreme | 1 GiB 缓冲上限，还修改 ECN、Fast Open、rp_filter 等，不建议新手直接使用 |
+| 仍显示 2.9.5 或 3.1.0 | 重新按第 3 节从本包安装，检查 `/usr/local/sbin/iperf3-tune --version` |
+| 连接被拒绝或超时 | 在 B 运行 `ss -ltn 'sport = :5201'`，检查监听、端口和允许来源 |
+| 发送算法不一致 | 确认 SSH 和测速地址指向同一台 B，检查服务端是否强制指定算法、两端 iperf3 是否报告实际算法 |
+| 没有 BBR | 只用发送端内核已经提供的算法，运行 `sysctl net.ipv4.tcp_available_congestion_control` 查看 |
+| 速度仍达不到目标 | 核对套餐上下行、两端 CPU 和时段。高重传时先检查拥塞和出口，调参无法解除线路限速 |
+| Debian 12 显示 iperf3 3.12 | 那是测速程序版本。管理脚本应显示 3.2.0。多流测试时留意单核负载 |
 
-省略档位默认使用 aggressive。后三档默认还会尝试停止 irqbalance，可用 `--no-nic-tune` 和 `--no-stop-irqbalance` 跳过相应操作。
-
-调优完成后按第 5 节相同条件复测，另存报告。测速不达标不会自动撤销已应用的配置。
-
-## 9. 后台测速
-
-先完成第 3 节的安装。后台模式需要 root，适合长时间测试或退出 SSH 后继续运行。
-
-```bash
-sudo /usr/local/sbin/iperf3-tune bench --peak --server 192.0.2.10 --port 5201 --bandwidth 1000 --detach
-sudo /usr/local/sbin/iperf3-tune watch
-```
-
-按 Ctrl+C 只退出观察界面，不停止后台任务。
-
-| 命令（安装后） | 用途 |
-| --- | --- |
-| `sudo /usr/local/sbin/iperf3-tune watch` | 查看进度 |
-| `sudo /usr/local/sbin/iperf3-tune tail` | 跟随日志 |
-| `sudo /usr/local/sbin/iperf3-tune status` | 查看状态 |
-| `sudo /usr/local/sbin/iperf3-tune stop` | 停止后台任务 |
-
-完成后保存报告：
-
-```bash
-sudo cat /var/lib/iperf3-tune/state.json > background.json
-```
-
-下一次测速会覆盖最近报告。后台启动成功不等于测速通过。后台 `optimize` 还需要 `--yes`，并且会修改系统。
-
-## 10. 定时调优（可选）
-
-定时任务需要 systemd，执行的是 `optimize`，不是单纯测速。只想比较平峰和晚高峰，请使用第 7 节。
-
-当前 3.1.0 安装器与 systemd 服务使用的 daemon 文件名不一致，需要先检查并补一个兼容链接：
-
-```bash
-if [ ! -e /usr/local/sbin/iperf3-tuned.sh ] && [ ! -L /usr/local/sbin/iperf3-tuned.sh ]; then
-  sudo ln -s /usr/local/sbin/iperf3-tuned /usr/local/sbin/iperf3-tuned.sh
-fi
-```
-
-若已有同名文件，先确认它指向正确程序，不要覆盖。
-
-确认 B 会持续运行 iperf3，并备份已有 `/etc/iperf3-tune/config.json` 后执行：
-
-```bash
-sudo /usr/local/sbin/iperf3-tuned init --peak --yes --server 192.0.2.10 --port 5201 --bandwidth 1000 --repeats 3
-sudo /usr/local/sbin/iperf3-tuned install
-sudo /usr/local/sbin/iperf3-tuned status
-```
-
-默认每周日 22:00（本机时间）执行主任务，最多随机延迟 10 分钟。另有每 6 小时的短测检查。详情和风险见[进阶手册](ADVANCED.md#定时任务)。
-
-停用：
-
-```bash
-sudo /usr/local/sbin/iperf3-tuned uninstall
-```
-
-停用定时任务不会恢复已经修改的系统参数。
-
-## 11. 恢复和卸载
-
-如果启用了定时任务，先停用。然后在调整过的机器上执行：
-
-```bash
-sudo /usr/local/sbin/iperf3-tune rollback
-sudo /usr/local/sbin/iperf3-tune status
-```
-
-如果没有安装系统命令，在原源码目录执行 `sudo bash ./iperf3-tune.sh rollback`。
-
-如果之前使用 SSH 密码方式双端调优，可以在 A 执行以下命令（替换实际 SSH 信息）：
-
-```bash
-sudo /usr/local/sbin/iperf3-tune rollback --ssh-host 192.0.2.10 --ssh-user root --ssh-port 22 --ssh-ask-pass
-```
-
-密钥登录则将 `--ssh-ask-pass` 换成 `--ssh-key /root/.ssh/id_ed25519`。远端回退依赖原有记录和临时脚本，失败时需要在 B 使用同版源码执行 `sudo bash ./iperf3-tune.sh rollback`。确认两端均已恢复。
-
-确认回退成功后，在源码目录卸载：
-
-```bash
-sudo bash ./uninstall.sh
-```
-
-卸载器会尝试本机回退并移除程序及定时任务，但保留依赖、配置、状态和日志目录，不会替你恢复 B。若第 10 节的兼容链接是你创建的，再手动移除该链接。
-
-## 12. 常见问题
-
-**提示未知选项 `--peak`？** 执行 `/usr/local/sbin/iperf3-tune --version`。如果是 2.9.5 等旧版，按第 3 节重新安装。下载新版源码不等于升级系统命令。
-
-**Debian 12 的 iperf3 是 3.12？** 这是测速工具自身的版本，与管理器 3.1.0 是两个不同版本。多流性能测试建议两端使用 iperf3 3.16 或更新版本。
-
-**提示 Git 目录已存在？** 使用第 3 节的新目录安装命令，不要进入旧目录继续安装。
-
-
-| 问题 | 解决办法 |
-| --- | --- |
-| 连接超时 | 检查 B 是否监听 5201，安全组是否允许 A |
-| server is busy | 等其他测速任务结束，B 不要使用 `-s -1` |
-| 单流慢、多流快 | 检查发送端 CPU、重传、算法、RTT 和窗口 |
-| BBR 不可用 | 检查内核支持，不必强行开启 |
-| JSON 文件为空 | 检查终端报错，确认不是预演或未完成的后台任务 |
-| 基准报告不匹配 | 核对两次参数和基准质量，不要覆盖基准文件 |
-| 找不到 iperf3-tune | 源码运行用 `bash ./iperf3-tune.sh`；安装后用完整路径 |
-| 调优失败 | VPS 或容器可能限制 sysctl、网卡操作，查看警告并检查实际参数 |
-
-连接不通时，在 B 执行：
-
-```bash
-ss -ltn 'sport = :5201'
-```
-
-在 A 执行：
-
-```bash
-iperf3 -c 192.0.2.10 -p 5201 -t 5 -R
-```
-
-如果原生 iperf3 都不通，先解决网络连接问题。
-
-## 13. 更多用法
-
-- [完整参数、窗口与算法扫描、SSH 双端调优](ADVANCED.md)
-- [项目验证记录](VALIDATION.md)
-- [iperf3 官方文档](https://software.es.net/iperf/invoking.html)
-
-查看命令帮助：`bash ./iperf3-tune.sh --help`。
-
-本项目的验证记录包含离线测试和受控 TCP 回环测试；真实公网晚高峰、SSH 双端部署和原生 iperf3 双向兼容性尚未完成验证。测速与调优结果以自己的实际线路为准，不保证提速。
+[完整参数、平峰对比和后台运行](ADVANCED.md) · [验证记录与测试范围](VALIDATION.md)

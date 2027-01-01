@@ -40,6 +40,11 @@ die()  { printf '%sERROR:%s %s\n' "${C_RED}" "${C_RESET}" "$*"; exit 1; }
 [[ "$(uname -s)" == "Linux" ]] || die "本工具依赖 sysctl / ethtool / procfs / sysfs, 仅支持 Linux (当前: $(uname -s))"
 [[ $EUID -eq 0 ]] || die "需要 root: sudo $0 $*"
 
+for f in iperf3-tune.sh iperf3-tuned.sh iperf3_bench.py iperf3_optimize.py; do
+    [[ -s "$SRC_DIR/$f" ]] || die "缺少 $f，请完整解压新版"
+done
+bash -n "$SRC_DIR/iperf3-tune.sh"
+bash -n "$SRC_DIR/iperf3-tuned.sh"
 # 1) 检测系统
 say "检测系统..."
 OS_ID="unknown"; OS_VER="unknown"; OS_LIKE=""
@@ -63,7 +68,7 @@ install_with_apt() {
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
     apt-get install -y -q --no-install-recommends \
-        python3 jq iperf3 ethtool iproute2 sysstat bc tar iputils-ping util-linux
+        python3 jq iperf3 ethtool iproute2 sysstat bc tar iputils-ping util-linux procps openssh-client
 }
 install_with_dnf() {
     dnf install -y -q epel-release 2>/dev/null || true
@@ -151,6 +156,7 @@ done
 python3 -I -c 'import sys; sys.exit(sys.version_info < (3,8))' || die "需要 Python 3.8 或更新版本"
 [[ -r "$SRC_DIR/iperf3_bench.py" ]] || die "缺少测速模块，请完整解压项目"
 
+bash "$SRC_DIR/iperf3-tune.sh" selftest >/dev/null 2>&1 || die "源码自检失败，未升级"
 # 4) 检查 BBR 内核支持
 say "检查 BBR 支持..."
 if modprobe tcp_bbr 2>/dev/null; then
@@ -172,22 +178,25 @@ chmod 755 /var/log/iperf3-tune
 # 6) 安装脚本
 say "安装脚本到 ${INSTALL_DIR}/"
 install -d "${INSTALL_DIR}"
+install -m 0644 "${SRC_DIR}/iperf3_optimize.py" "${INSTALL_DIR}/iperf3_optimize.py"
 install -m 0644 "${SRC_DIR}/iperf3_bench.py" "${INSTALL_DIR}/iperf3_bench.py"
 install -m 0755 "${SRC_DIR}/iperf3-tune.sh"  "${INSTALL_DIR}/iperf3-tune"
 install -m 0755 "${SRC_DIR}/iperf3-tuned.sh" "${INSTALL_DIR}/iperf3-tuned"
 # daemon 脚本会 source 主脚本, 它通过 $SCRIPT_DIR 寻找, 我们打个兼容符号
-ln -sf "${INSTALL_DIR}/iperf3-tune" "${INSTALL_DIR}/iperf3-tune.sh" 2>/dev/null || true
+ln -sf "${INSTALL_DIR}/iperf3-tune" "${INSTALL_DIR}/iperf3-tune.sh"
+ln -sf "${INSTALL_DIR}/iperf3-tuned" "${INSTALL_DIR}/iperf3-tuned.sh"
 
 # 7) 验证
 say "验证安装..."
 if "${INSTALL_DIR}/iperf3-tune" --help >/dev/null 2>&1; then
     _installed_ver=$("${INSTALL_DIR}/iperf3-tune" --version 2>/dev/null || echo "?")
+    [[ "$_installed_ver" == 3.2.0 ]] || die "安装版号不符，停止"
     echo "  iperf3-tune: OK (已安装版本 ${_installed_ver}, 路径 ${INSTALL_DIR}/iperf3-tune)"
     # v2.9.2: 自检关键修复是否生效 (不需要 iperf3/网络/root)
     if "${INSTALL_DIR}/iperf3-tune" selftest >/dev/null 2>&1; then
         echo "  selftest:   通过 (关键修复均生效)"
     else
-        echo "  selftest:   ${C_YELLOW}有项未通过, 运行 'iperf3-tune selftest' 查看${C_RESET}"
+        die "已安装程序自检失败，请检查完整解压目录"
     fi
     # 若 PATH 里还有别的 iperf3-tune, 提醒避免跑到旧的
     _which=$(command -v iperf3-tune 2>/dev/null || echo "")
@@ -204,15 +213,10 @@ cat <<EOF
 
 ${C_BOLD}========== 安装完成 ==========${C_RESET}
 
-先在授权的对端运行 iperf3 -s。以下 1000 代表实际下行容量，单位 Mbps。
-  iperf3-tune bench --peak --server HOST --bandwidth 1000 --json > normal.json
-  iperf3-tune bench --peak --server HOST --bandwidth 1000 --baseline normal.json --json > evening.json
+先在你管理的 B 上启动 iperf3 -s，限制测速端口来源。
+在 A 上启动向导
+  sudo ${INSTALL_DIR}/iperf3-tune wizard
 
-上行请改用 --direction forward 并填写上行带宽。测试会占用带宽，请留意流量费用。
-默认只测连接，系统调优需单独执行。建议先预演。
-  sudo iperf3-tune tune --peak --dry-run
-  sudo iperf3-tune tune --peak
-  sudo iperf3-tune rollback
-
-详情见压缩包内 README.md。未启用任何定时任务。
+1 和 2 只测速。3 调本机。4 会询问 SSH 信息，比较两端系统设置。
+未达标时也会保留综合实测最好的有效配置。没启用新的定时任务。
 EOF

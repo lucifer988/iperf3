@@ -18,12 +18,13 @@ systemctl daemon-reload || true
 
 echo "==> 回退 sysctl 优化..."
 if [[ -x "${INSTALL_DIR}/iperf3-tune" ]]; then
-    "${INSTALL_DIR}/iperf3-tune" rollback --yes 2>/dev/null || true
+    "${INSTALL_DIR}/iperf3-tune" rollback --yes || { echo "回退未完成，保留程序"; exit 1; }
 fi
 
 echo "==> 删除脚本..."
 rm -f "${INSTALL_DIR}/iperf3-tune" \
       "${INSTALL_DIR}/iperf3-tune.sh" \
+      "${INSTALL_DIR}/iperf3_optimize.py" "${INSTALL_DIR}/iperf3-tuned.sh" \
       "${INSTALL_DIR}/iperf3_bench.py" "${INSTALL_DIR}/iperf3-tuned"
 
 echo "==> 保留以下目录 (含配置/历史数据), 如需彻底清理请手动 rm:"

@@ -149,6 +149,10 @@ cmd_run() {
     ASSUME_YES=1
 
     CMD=optimize
+    exec 9>"$STATE_DIR/benchmark.lock"
+    flock -n 9 || die "已有任务，跳过本次定时调优"
+    [[ ! -e "$STATE_DIR/adaptive.pending.json" ]] || die "试用中断，请先检查并恢复"
+    trap 'stop_remote_iperf3_if_started || true; _cleanup_tmp' EXIT
     check_dependencies python3 iperf3 jq
     run_benchmark validate
     cmd_optimize
@@ -167,6 +171,9 @@ cmd_canary() {
     setup_daemon_log
     read_config
 
+    exec 9>"$STATE_DIR/benchmark.lock"
+    flock -n 9 || die "已有任务，跳过短测"
+    [[ ! -e "$STATE_DIR/adaptive.pending.json" ]] || die "存在未完成的试用"
     if [[ ! -f "$BASELINE_FILE" ]]; then
         warn "无 baseline, 跳过 canary"
         return 0

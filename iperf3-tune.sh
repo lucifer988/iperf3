@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# iperf3-tune 3.1.0 — Linux TCP 调优与测量
+# iperf3-tune 3.2.0 — Linux TCP 调优与测量
 # peak 为可选档。测速使用独立连接，系统设置仅由 tune / optimize 应用。
 # 单流、多流和时段对比的测量规则详见 README.md。
 
@@ -9,12 +9,17 @@ shopt -s nullglob
 # ---------------------------------------------------------------------------
 # 常量
 # ---------------------------------------------------------------------------
-readonly VERSION="3.1.0"
+readonly VERSION="3.2.0"
 export LC_NUMERIC=C
 readonly SCRIPT_PATH="${BASH_SOURCE[0]}"
 readonly SCRIPT_NAME="$(basename "${SCRIPT_PATH}")"
 
 readonly ENGINE="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)/iperf3_bench.py"
+readonly ADAPTER="$(dirname "$ENGINE")/iperf3_optimize.py"
+MAX_ROUNDS=3
+MAX_SECONDS=1800
+BUDGET_MIB=131072
+ADAPT_ID=""
 if [[ $EUID -ne 0 ]]; then
     _home="${XDG_STATE_HOME:-${HOME:-.}/.local/state}/iperf3-tune"
     : "${IPERF3_TUNE_CONFIG_DIR:=$_home/config}" "${IPERF3_TUNE_STATE_DIR:=$_home}" "${IPERF3_TUNE_LOG_DIR:=$_home/log}"
@@ -174,7 +179,7 @@ trap _cleanup_tmp EXIT
 # v2.7.0: 哪些命令会修改系统 (需要 root + 改前确认)
 cmd_mutates_system() {
     case "$1" in
-        tune|optimize|rollback) return 0 ;;
+        tune|optimize|rollback|recover) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -189,7 +194,7 @@ preflight_check() {
         die "本工具依赖 Linux 的 sysctl / procfs / sysfs / ethtool, 不支持当前系统: ${os}"
     fi
 
-    # 2) bash >= 4 (用到关联数组 / mapfile / ${x@Q})
+    # 2) bash >= 4 (用到关联数组 / mapfile)
     if (( BASH_VERSINFO[0] < 4 )); then
         die "需要 bash >= 4 (当前 ${BASH_VERSION}); macOS 自带 bash 3.2 不支持"
     fi
@@ -982,7 +987,7 @@ measure_rtt() {
 run_benchmark() {
     local mode="${1:-run}" nic=0 rtt=0 loss iface cpus="" remote=""
     [[ -r "$ENGINE" ]] || die "缺少测速模块 $ENGINE，请从同一压缩包完整安装"
-    if [[ "$mode" == run ]]; then
+    if [[ "$mode" == run || "$mode" == adaptive ]]; then
         nic=$(detect_nic_speed_mbps)
         iface=$(detect_primary_iface) || iface=""
         IFS='|' read -r rtt loss <<<"$(measure_rtt "$SERVER")"
@@ -1011,8 +1016,14 @@ run_benchmark() {
     (( NO_PACING )) && args+=(--no-pacing)
     (( JSON_OUT )) && args+=(--json)
     (( VERBOSE )) && args+=(--verbose)
-    [[ "$mode" != run ]] && args+=("--$mode")
-    python3 -I "$ENGINE" "${args[@]}"
+    if [[ "$mode" == adaptive ]]; then
+        args+=(--adaptive --run-id "$ADAPT_ID" --sysctl-file "$SYSCTL_FILE" --preferred "$CONGESTION"
+               --max-rounds "$MAX_ROUNDS" --max-seconds "$MAX_SECONDS" --budget-mib "$BUDGET_MIB")
+        [[ -z "$SSH_HOST" ]] || args+=(--dual)
+    elif [[ "$mode" != run ]]; then
+        args+=("--$mode")
+    fi
+    python3 -IB "$ENGINE" "${args[@]}"
 }
 
 cmd_bench() {
@@ -1807,6 +1818,10 @@ remote_tune() {
 
     local remote_script
     remote_script=$(ssh_remote "mktemp /tmp/iperf3-tune.XXXXXX 2>/dev/null" 2>/dev/null | tr -d '\r' | head -1)
+    if [[ "$remote_script" == /var/lib/iperf3-tune/adaptive-tune.sh ]]; then
+        remote_root_run "bash $remote_script rollback --yes" || die "远端回退未完成"
+        return 0
+    fi
     [[ "$remote_script" =~ ^/tmp/iperf3-tune\.[a-zA-Z0-9]+$ ]] || { err "无法创建有效的远端临时文件"; return 1; }
     jq -n --arg host "$SSH_HOST" --arg path "$remote_script" \
         '{host:$host, script:$path}' > "${STATE_DIR}/remote.json" 2>/dev/null || true
@@ -1855,12 +1870,97 @@ remote_tune() {
     return 0
 }
 
+# 3.2: keep credentials in Bash. Only a short allowlist of commands travels
+# between the optimizer and the SSH worker. Never evaluate strings from a report.
+adaptive_stage_file() {
+    local source="$1" target="$2" tmp hash rc=0
+    tmp=$(ssh_remote 'mktemp /tmp/iperf3-stage.XXXXXXXXXX' </dev/null) || return 1
+    [[ "$tmp" =~ ^/tmp/iperf3-stage\.[a-zA-Z0-9]{10}$ ]] || return 1
+    hash=$(sha256sum "$source") || return 1
+    hash=${hash%% *}
+    [[ "$hash" =~ ^[a-f0-9]{64}$ ]] || return 1
+    if scp_to_remote "$source" "$tmp"; then
+        remote_root_run "install -d -m 700 /var/lib/iperf3-tune &&
+            install -m 700 '$tmp' '$target.$ADAPT_ID' &&
+            echo '$hash  $target.$ADAPT_ID' | sha256sum -c - >/dev/null &&
+            mv -f '$target.$ADAPT_ID' '$target'" </dev/null || rc=1
+    else
+        rc=1
+    fi
+    ssh_remote "rm -f '$tmp'" </dev/null || true
+    return "$rc"
+}
+
+adaptive_remote_setup() {
+    ssh_reachable && remote_detect_sudo_mode || die "双端调优需要能管理 B 的 SSH 账号，未开始试写"
+    local dir=/var/lib/iperf3-tune
+    remote_root_run "test ! -f $dir/adaptive.pending.json" </dev/null ||
+        die "远端有未完成的试用或不可访问。请检查运行状态，必要时执行 recover"
+    local remote_script="$dir/adaptive-tune.sh"
+    log "准备远端依赖和调优程序，先保留原参数测速"
+    adaptive_stage_file "$SCRIPT_PATH" "$remote_script" || die "远端主脚本上传或核对失败"
+    adaptive_stage_file "$ADAPTER" "$dir/iperf3_optimize.py" || die "远端调优模块上传或核对失败"
+    remote_root_run "bash -c 'source $remote_script; AUTO_INSTALL=1; PROFILE=peak; check_dependencies python3 iperf3 jq ip ss; ensure_dirs; python3 -I -B $dir/iperf3_optimize.py -h >/dev/null'" </dev/null >&2 ||
+        die "无法准备远端依赖，未开始试写"
+    jq -n --arg host "$SSH_HOST" --arg path "$remote_script" \
+        '{host:$host, script:$path}' > "$STATE_DIR/remote.json"
+    ensure_remote_iperf3_server || die "远端测速服务不可用"
+}
+
+adaptive_rpc() {
+    local request reply
+    while IFS= read -r request; do
+        if [[ "$request" =~ ^(begin\ (send|receive)|trial\ [a-zA-Z0-9_]+\ [0-9]{1,3}|save|finish|abort)$ ]] &&
+            reply=$(remote_root_run "python3 -IB /var/lib/iperf3-tune/iperf3_optimize.py $ADAPT_ID $request" </dev/null) &&
+            [[ "$reply" != *$'\n'* ]] && jq -e 'type == "object" or type == "null"' <<<"$reply" >/dev/null; then
+            printf '%s\n' "$reply"
+        else
+            printf 'ERROR\n'
+        fi
+    done
+}
+
+adaptive_recover() {
+    require_root
+    local token=00000000000000000000000000000000
+    python3 -IB "$ADAPTER" "$token" recover --state-dir "$STATE_DIR" --sysctl-file "$SYSCTL_FILE" >&2 ||
+        die "本机恢复失败，保留原记录"
+    if [[ -n "$SSH_HOST" ]]; then
+        remote_root_run "python3 -IB /var/lib/iperf3-tune/iperf3_optimize.py $token recover" </dev/null >&2 ||
+            die "远端恢复失败，请检查 B 的恢复记录"
+    fi
+    ok "已处理指定主机上中断的试用（如有）"
+}
+
+adaptive_optimize() {
+    local rc=0
+    ADAPT_ID=$(python3 -I -c 'import uuid;print(uuid.uuid4().hex)')
+    if [[ -n "$SSH_HOST" ]]; then
+        adaptive_remote_setup
+        # Use a separate channel for commands. The completed report is read
+        # only after the worker exits and the run ID has been checked.
+        coproc PEER { adaptive_rpc; }
+        local worker=$PEER_PID rd=${PEER[0]} wr=${PEER[1]}
+        run_benchmark adaptive <&"$rd" >&"$wr" || rc=$?
+        exec {wr}>&-
+        wait "$worker" || warn "SSH 工作进程提前退出，请核对报告"
+        stop_remote_iperf3_if_started
+    else
+        run_benchmark adaptive || rc=$?
+    fi
+    if ! jq -e --arg id "$ADAPT_ID" '.run_id==$id and .deployment.action!=null' "$STATE_FILE" >/dev/null 2>&1; then
+        die "调优中断，未生成本次完整报告。请检查两端，在没有活动任务时执行 recover"
+    fi
+    if (( JSON_OUT )); then cat "$STATE_FILE"; fi
+    if (( rc != 0 )); then exit "$rc"; fi
+    return 0
+}
+
 remote_rollback() {
     [[ -z "$SSH_HOST" ]] && return 0
     log "${C_BOLD}========== 远端回退 ==========${C_RESET}"
     if ! ssh_remote "echo OK" >/dev/null 2>&1; then
-        warn "无法 SSH 到远端, 跳过"
-        return 0
+        die "无法 SSH 到远端，远端回退未执行"
     fi
     # v2.9.0: 从本地 state 读回 remote_tune 时记录的远端脚本路径
     local remote_script=""
@@ -1870,8 +1970,7 @@ remote_rollback() {
         [[ "$rh" == "$SSH_HOST" ]] && remote_script=$(jq -r '.script // ""' "${STATE_DIR}/remote.json" 2>/dev/null)
     fi
     if [[ -z "$remote_script" ]]; then
-        warn "无远端脚本路径记录 (可能从未 remote_tune, 或在别处执行的), 跳过远端 rollback"
-        return 0
+        die "无匹配的远端记录，请到 B 使用同版脚本回退"
     fi
     [[ "$remote_script" =~ ^/tmp/iperf3-tune\.[a-zA-Z0-9.]+$ ]] || die "远端脚本路径无效"
     if ssh_remote "test -f $remote_script"; then
@@ -1879,7 +1978,7 @@ remote_rollback() {
         stop_remote_iperf3_if_started
         ssh_remote "rm -f $remote_script" >/dev/null 2>&1 || true
     else
-        warn "远端 $remote_script 不存在, 跳过 (可能已被清理)"
+        die "远端 $remote_script 不存在，请到 B 使用同版脚本回退"
     fi
 }
 
@@ -1898,6 +1997,15 @@ cmd_detect() {
 # v2.7.0: 列出本次调优会对系统造成的影响项 (供改前确认 / dry-run 展示)
 tuning_impact_items() {
     local -a items=()
+    if [[ "$CMD" == optimize && "$PROFILE" == peak ]]; then
+        items+=("先测原配置，最多试用 $MAX_ROUNDS 组真实内核设置并复核，测速预算 ${MAX_SECONDS}s / ${BUDGET_MIB} MiB（估算）"
+                "会改变系统 TCP 自动缓冲上限（含按带宽和延迟下调）、默认队列和可控发送端的默认算法。影响其他新连接"
+                "即使未达标也保留综合实测最好的可用组。若原配置更好或没有有效数据则恢复原状")
+        [[ "$DIRECTION" != reverse || -n "$SSH_HOST" ]] || items+=("仅本机接收端，B 的发送算法不会改变。双端请同时指定 --ssh-host")
+        [[ -z "$SSH_HOST" ]] || items+=("含远端 $SSH_HOST，需为同一台测速主机。会按需安装依赖、临时启动测速服务")
+        printf '%s\n' "${items[@]}"
+        return 0
+    fi
     items+=("写入并加载 ${SYSCTL_FILE} (profile=${PROFILE}: 调大 TCP 缓冲/队列等内核参数)")
     if [[ "$PROFILE" == peak ]]; then
         items+=("优先使用已加载的 ${CONGESTION}，不可用时保留原算法。默认 qdisc 尝试 fq，不替换现有队列")
@@ -1954,7 +2062,7 @@ cmd_optimize() {
     log "目标 server: $SERVER:$PORT"
     log "profile: $PROFILE  direction: $DIRECTION  duration: ${DURATION}s repeats: $REPEATS"
     log "发送端: ${C_BOLD}$(sender_label)${C_RESET}"
-    if [[ "$DIRECTION" == "reverse" ]]; then
+    if [[ "$DIRECTION" == "reverse" && "$PROFILE" != peak ]]; then
         if [[ -n "$SSH_HOST" ]]; then
             log "  → -R 下 server 是发送端, ${C_BOLD}server 端调优是重点${C_RESET} (sysctl 发送缓冲 / 拥塞算法 / 网卡 offload / 中断亲和)"
         else
@@ -1969,10 +2077,15 @@ cmd_optimize() {
     confirm_or_die "即将修改本机${SSH_HOST:+及远端 ${SSH_HOST}}网络栈 (profile=${PROFILE}), 涉及:" "${_items[@]}"
 
     # 步骤 1/4: 检测
-    log "${C_BOLD}━━━ 步骤 1/4: 本机瓶颈检测 ━━━${C_RESET}"
+    log "本机瓶颈检测"
     local report; report=$(detect_all)
     print_report "$report"
 
+    if [[ "$PROFILE" == peak ]]; then
+        log "开始实测调优，保留原配置参加排名"
+        adaptive_optimize
+        return 0
+    fi
     # 步骤 2/4: 本机 tune
     if [[ "$DIRECTION" == "reverse" ]]; then
         log "${C_BOLD}━━━ 步骤 2/4: 本机优化 (reverse 下本机是接收端, 次要) ━━━${C_RESET}"
@@ -2115,6 +2228,17 @@ cmd_status() {
           ((.single,.multi)|select(.!=null)|"  \(.streams) 流  \(.verdict)  \(.reasons|join("，"))")' "$STATE_FILE" >&2
     fi
 
+    if [[ -e "$STATE_DIR/adaptive.pending.json" ]]; then
+        warn "存在未完成的调优，确认没有运行中的任务后执行 recover"
+    fi
+    if [[ -r "$STATE_FILE" ]] && jq -e '.deployment' "$STATE_FILE" >/dev/null; then
+        jq -r '"  本轮配置处理  \(.deployment.action)  方案  \(.deployment.winner // "无")  范围  \(.deployment.scope)",
+          (.deployment.settings | to_entries[] |
+            "  \(.key)  当时确认的算法  \(.value["net.ipv4.tcp_congestion_control"])")' "$STATE_FILE" >&2
+    fi
+    if [[ -f "$STATE_DIR/best-system.json" ]]; then
+        log "最近成功择优记录（历史） $STATE_DIR/best-system.json"
+    fi
     if [[ -f "$PID_FILE" ]]; then
         local pid; pid=$(cat "$PID_FILE")
         if kill -0 "$pid" 2>/dev/null; then
@@ -2138,6 +2262,7 @@ cmd_watch() {
             "服务端: \(.server):\(.port)",
             "开始:   \(.started)",
             "更新:   \(.last_update // "—")",
+            "当前阶段  \(.stage // "测速")",
             "",
             (.results[] | "  \(.streams) 流: \(.bandwidth_mbps // "测试中") Mbps  重传 \(.retransmits // "—") (\(.retrans_rate_pct // "—")%)  评分 \(.score // "—")")
         ' "$pf" 2>/dev/null
@@ -2278,10 +2403,12 @@ ${C_BOLD}iperf3-tune v${VERSION}${C_RESET} — iperf3 高速低重传调优工�
   $SCRIPT_NAME <命令> [选项]
 
 命令:
+  wizard              新手向导，选择测速、本机调优、双端调优或回退
   detect              检测系统瓶颈 (不修改任何配置)
   tune                仅应用本机 sysctl + 网卡优化
   bench               仅运行 iperf3 测试 (不改系统)
-  optimize            完整流程: detect → tune → remote_tune → bench
+  optimize            --peak 时实测系统配置，未达标也保留最佳可用方案
+  recover             仅恢复中断的试用，双端时加原 SSH 选项
   rollback            回退本机及远端的 sysctl 配置
   status              查看当前优化状态与最近测试结果
   watch               实时查看后台任务进度
@@ -2299,8 +2426,11 @@ ${C_BOLD}iperf3-tune v${VERSION}${C_RESET} — iperf3 高速低重传调优工�
   --mss N                      估算重传率用 MSS (默认 1448)
 
 调优参数:
-  --profile NAME               peak | balanced | aggressive | extreme (默认 aggressive)
+  --profile NAME               peak | balanced | aggressive | extreme (optimize 默认 peak，tune 默认 aggressive)
   --peak                       等同 --profile peak，单流和多流独立复测，默认最多 8 流
+  --max-rounds N               optimize --peak 最多试用的组数，默认 3，范围 1–8
+  --max-seconds N              optimize --peak 测速总时间预算秒数，默认 1800
+  --budget-mib N               optimize --peak 估算流量预算，默认 131072 MiB
   --single-target PCT          peak 单流目标 (默认 80，按 --bandwidth 计算)
   --min-stability PCT          peak 吞吐稳定度下限 (默认 85)
   --baseline FILE              比较同条件的平峰 JSON 报告
@@ -2366,45 +2496,16 @@ SSH 参数 (远端同步调优):
   -h, --help                   显示本帮助
   -V, --version                显示版本
 
-典型示例:
-  ${C_CYAN}# 仅检测 (只读, 不改系统)${C_RESET}
-  sudo $SCRIPT_NAME detect
+常用命令（请替换示例地址和带宽）
+  sudo $SCRIPT_NAME wizard
+  $SCRIPT_NAME bench --peak --server 192.0.2.10 --bandwidth 1000
+  sudo $SCRIPT_NAME optimize --peak --server 192.0.2.10 --bandwidth 1000 --dry-run
+  sudo $SCRIPT_NAME optimize --peak --server 192.0.2.10 --bandwidth 1000 --ssh-host 192.0.2.10 --ssh-ask-pass
+  sudo $SCRIPT_NAME status
+  sudo $SCRIPT_NAME rollback --ssh-host 192.0.2.10 --ssh-ask-pass
 
-  ${C_CYAN}# 预演: 看看会改哪些东西, 但不真正执行 (生产先跑这个)${C_RESET}
-  sudo $SCRIPT_NAME optimize --dry-run \\
-      --server 1.2.3.4 --ssh-host 1.2.3.4 --ssh-key ~/.ssh/id_rsa \\
-      --profile aggressive
-
-  ${C_CYAN}# 单流打满 + 最低重传 (本版重点): 自动绑核 + BDP 窗口 + 零拷贝${C_RESET}
-  sudo $SCRIPT_NAME optimize --single \\
-      --server 1.2.3.4 \\
-      --ssh-host 1.2.3.4 --ssh-user root --ssh-key ~/.ssh/id_rsa \\
-      --profile aggressive
-
-  ${C_CYAN}# 单流全自动寻优: 扫拥塞算法(server端)+窗口+CPU, 选最优组合${C_RESET}
-  sudo $SCRIPT_NAME optimize --scan \\
-      --server 1.2.3.4 \\
-      --ssh-host 1.2.3.4 --ssh-user root --ssh-key ~/.ssh/id_rsa \\
-      --profile aggressive
-
-  ${C_CYAN}# 完整流程 + 后台 (推荐, 高速链路避免 SSH 断开)${C_RESET}
-  sudo $SCRIPT_NAME optimize --detach --yes \\
-      --server 1.2.3.4 \\
-      --ssh-host 1.2.3.4 --ssh-user root --ssh-key ~/.ssh/id_rsa \\
-      --profile aggressive
-
-  ${C_CYAN}# 需要用密码时: 交互输入 (不进 history/ps), 而不是 --ssh-pass 明文${C_RESET}
-  sudo $SCRIPT_NAME optimize \\
-      --server 1.2.3.4 \\
-      --ssh-host 1.2.3.4 --ssh-ask-pass \\
-      --profile aggressive
-
-  ${C_CYAN}# 查看进度 / 日志 / 停止 / 回退${C_RESET}
-  sudo $SCRIPT_NAME watch
-  sudo $SCRIPT_NAME tail
-  sudo $SCRIPT_NAME stop
-  sudo $SCRIPT_NAME rollback --yes
-
+  bench 的扫描和限速只作用于测速。optimize --peak 直接比较系统参数。
+  即使退出码为 2，仍可能已写入最佳配置。请看 deployment.action。
 更多文档见本次发布包内 README.md
 EOF
 }
@@ -2412,11 +2513,12 @@ EOF
 parse_args() {
     [[ $# -eq 0 ]] && { usage; exit 1; }
 
-    local max_set=0 ret_set=0 util_set=0 peak_args=0
+    local max_set=0 ret_set=0 util_set=0 peak_args=0 budget_args=0
     CMD="$1"; shift
+    if [[ "$CMD" == optimize ]]; then PROFILE=peak; fi
 
     case "$CMD" in
-        detect|tune|bench|optimize|rollback|status|watch|tail|stop|selftest|help|--help|-h|version|--version|-V)
+        detect|tune|bench|optimize|rollback|recover|status|watch|tail|stop|selftest|help|--help|-h|version|--version|-V)
             ;;
         *)
             err "未知命令: $CMD"
@@ -2427,7 +2529,7 @@ parse_args() {
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --server|--port|--time|--duration|--repeats|--max-parallel|--direction|--mss|--profile|--congestion|--retrans-threshold|--retrans-penalty|--target-utilization|--single-target|--min-stability|--min-retention|--baseline|--window|--window-max|--bandwidth|--mtu|--cpu|--cpu-remote|--window-list|--congestion-list|--scan-time|--scan-repeats|--ssh-host|--ssh-user|--ssh-port|--ssh-key|--ssh-pass|--ssh-pass-file|--sudo-pass|--sudo-pass-file)
+            --max-rounds|--max-seconds|--budget-mib|--server|--port|--time|--duration|--repeats|--max-parallel|--direction|--mss|--profile|--congestion|--retrans-threshold|--retrans-penalty|--target-utilization|--single-target|--min-stability|--min-retention|--baseline|--window|--window-max|--bandwidth|--mtu|--cpu|--cpu-remote|--window-list|--congestion-list|--scan-time|--scan-repeats|--ssh-host|--ssh-user|--ssh-port|--ssh-key|--ssh-pass|--ssh-pass-file|--sudo-pass|--sudo-pass-file)
                 [[ $# -ge 2 && -n "${2:-}" ]] || die "$1 缺少参数值" ;;
         esac
         case "$1" in
@@ -2445,6 +2547,9 @@ parse_args() {
             --retrans-penalty)   RETRANS_PENALTY="$2"; shift 2 ;;
             --target-utilization) TARGET_UTILIZATION="$2"; util_set=1; shift 2 ;;
             --peak) PROFILE=peak; shift ;;
+            --max-rounds) MAX_ROUNDS="$2"; budget_args=1; shift 2 ;;
+            --max-seconds) MAX_SECONDS="$2"; budget_args=1; shift 2 ;;
+            --budget-mib) BUDGET_MIB="$2"; budget_args=1; shift 2 ;;
             --single-target) SINGLE_TARGET="$2"; peak_args=1; shift 2 ;;
             --min-stability) MIN_STABILITY="$2"; peak_args=1; shift 2 ;;
             --min-retention) MIN_RETENTION="$2"; peak_args=1; shift 2 ;;
@@ -2577,10 +2682,23 @@ parse_args() {
         die "平峰对比、稳定度和限速参数仅用于 --peak"
     fi
     local name value
-    for name in PORT SSH_PORT DURATION REPEATS MAX_PARALLEL MSS SCAN_TIME SCAN_REPEATS; do
+    for name in MAX_ROUNDS MAX_SECONDS BUDGET_MIB PORT SSH_PORT DURATION REPEATS MAX_PARALLEL MSS SCAN_TIME SCAN_REPEATS; do
         value="${!name}"
         [[ "$value" =~ ^[1-9][0-9]{0,7}$ ]] || die "$name 必须是正整数"
     done
+    if (( budget_args )) && [[ "$CMD" != optimize || "$PROFILE" != peak ]]; then
+        die "轮数、时间和流量预算仅适用于 optimize --peak"
+    fi
+    (( MAX_ROUNDS <= 8 && MAX_SECONDS <= 86400 )) || die "候选组上限 8，测速时间上限 86400 秒"
+    if [[ "$CMD" == optimize && "$PROFILE" == peak ]]; then
+        if [[ -z "$SSH_HOST" && ( -n "$SSH_KEY$SSH_PASS_FILE$SSH_PASS" || $SSH_ASK_PASS == 1 ) ]]; then
+            die "双端调优还需要 --ssh-host，或使用 wizard 选择 4"
+        fi
+        [[ -r "$ADAPTER" ]] || die "调优模块缺失，请安装完整 3.2.0 包"
+        if [[ -n "$WINDOW$WINDOW_LIST$PIN_CPU$REMOTE_PIN_CPU" ]] || (( SCAN_WINDOW || SCAN_CPU || SCAN_ALL )); then
+            die "要测固定窗口、绑核或 --scan，请用 bench --peak。系统调优按真实默认值复测"
+        fi
+    fi
     (( PORT <= 65535 && SSH_PORT <= 65535 )) || die "端口范围为 1 到 65535"
     (( DURATION >= 5 && SCAN_TIME >= 3 )) || die "--time 至少 5 秒，--scan-time 至少 3 秒"
     (( MAX_PARALLEL <= 32 )) || die "--max-parallel 范围为 1 到 32"
@@ -2614,7 +2732,91 @@ parse_args() {
 # ---------------------------------------------------------------------------
 # main (sourced 时不执行)
 # ---------------------------------------------------------------------------
+# Wizard builds an argument array and passes through the same validation, confirmation
+# and rollback code as the documented CLI. No credentials are stored in the wizard.
+wizard() {
+    [[ -t 0 ]] || die "向导需要交互终端"
+    local action server port direction bandwidth user sshport login key host answer budget
+    local -a args=()
+    printf '%s\n' "iperf3-tune $VERSION" \
+      "  1  只测速（单流短测）" "  2  单流和多流验收（只测速）" \
+      "  3  调优本机并实测择优" "  4  通过 SSH 调优两端并实测择优" \
+      "  5  看最近报告" "  6  回退本机" "  7  回退两端" "  0  退出" >&2
+    read -rp "请选择 [0] " action
+    case "$action" in
+        0|"") return 0 ;;
+        5) exec bash "$SCRIPT_PATH" status ;;
+        1|2) args=(bench --peak) ;;
+        3|4) require_root; args=(optimize --peak) ;;
+        6|7) require_root; args=(rollback) ;;
+        *) die "无效选项" ;;
+    esac
+    if (( action <= 4 )); then
+        read -rp "B 的测速 IP 或域名 " server
+        [[ -n "$server" ]] || die "请填写测速地址"
+        read -rp "iperf3 端口 [5201] " port
+        read -rp "方向，1 下载，2 上传 [1] " direction
+        case "$direction" in
+            1|"") direction=reverse ;;
+            2) direction=forward ;;
+            *) die "方向无效" ;;
+        esac
+        args+=(--server "$server" --port "${port:-5201}" --direction "$direction")
+        if [[ "$action" == 1 ]]; then
+            args=(bench --server "$server" --port "${port:-5201}" --direction "$direction" --single --time 10 --repeats 1)
+        else
+            read -rp "该方向的套餐带宽 Mbps（只填数字） " bandwidth
+            [[ "$bandwidth" =~ ^[1-9][0-9]{0,8}$ ]] || die "请填写实际带宽，例如 1000"
+            args+=(--bandwidth "$bandwidth" --time 10 --scan-time 4 --repeats 3)
+        fi
+        if [[ "$action" == 3 || "$action" == 4 ]]; then
+            echo "会实测原配置和最多 3 组候选。千兆持续跑满 1 分钟约传 7.5 GB。" >&2
+            read -rp "估算测速预算 MiB [65536] " budget
+            args+=(--budget-mib "${budget:-65536}" --max-seconds 1200)
+        fi
+    fi
+    if [[ "$action" == 4 || "$action" == 7 ]]; then
+        echo "仅填写已核对主机身份且由你管理的 B。SSH 地址可以与测速地址不同。" >&2
+        read -rp "B 的 SSH 地址 ${server:+[$server]} " host
+        host=${host:-${server:-}}
+        [[ -n "$host" ]] || die "请填写 SSH 地址"
+        read -rp "SSH 用户 [root] " user
+        read -rp "SSH 端口 [22] " sshport
+        args+=(--ssh-host "$host" --ssh-user "${user:-root}" --ssh-port "${sshport:-22}")
+        read -rp "登录方式，1 密码，2 密钥 [1] " login
+        case "$login" in
+            1|"") command -v sshpass >/dev/null || die "密码登录需 sshpass，Debian 可运行 apt-get install -y sshpass"
+                   args+=(--ssh-ask-pass) ;;
+            2) read -rp "SSH 私钥绝对路径 [/root/.ssh/id_ed25519] " key
+               key=${key:-/root/.ssh/id_ed25519}
+               [[ "$key" == /* && -r "$key" ]] || die "无法读取指定私钥"
+               args+=(--ssh-key "$key") ;;
+            *) die "登录方式无效" ;;
+        esac
+        if [[ "${user:-root}" != root ]]; then
+            read -rp "远端 sudo 需要单独输入密码吗 [y/N] " answer
+            if [[ "$answer" =~ ^[Yy]$ ]]; then args+=(--sudo-ask-pass); fi
+        fi
+    fi
+    if [[ "$action" == 6 || "$action" == 7 ]]; then
+        confirm_or_die "将恢复最初备份，范围为本机${host:+及远端 $host}"
+    elif [[ "$action" == 3 || "$action" == 4 ]]; then
+        read -rp "先只预演，检查参数和修改范围吗 [Y/n] " answer
+        if [[ ! "$answer" =~ ^[Nn]$ ]]; then
+            bash "$SCRIPT_PATH" "${args[@]}" --dry-run
+            read -rp "预演结束。进入正式调优流程吗 [y/N] " answer
+            [[ "$answer" =~ ^[Yy]$ ]] || return 0
+        fi
+    fi
+    exec bash "$SCRIPT_PATH" "${args[@]}"
+}
+
 main() {
+    if [[ "${1:-}" == wizard ]]; then
+        [[ $# == 1 ]] || die "向导不接收附加参数"
+        wizard
+        return 0
+    fi
     parse_args "$@"
 
     case "$CMD" in
@@ -2628,7 +2830,16 @@ main() {
     # 预演在创建目录、探测 SSH、安装依赖和运行网络测试之前返回。
     if [[ $DRY_RUN -eq 1 ]]; then
         case "$CMD" in
-            tune|optimize) tuning_impact_items >&2; build_sysctl "$PROFILE" >&2 ;;
+            tune|optimize)
+                tuning_impact_items >&2
+                if [[ "$CMD" == optimize && "$PROFILE" == peak ]]; then
+                    [[ -z "$SSH_HOST" ]] || log "[dry-run] SSH $SSH_USER@$SSH_HOST 端口 $SSH_PORT，预演不登录"
+                    log "[dry-run] 比较原设置与候选，优先 ${CONGESTION}，候选 ${CONGESTION_LIST:-bbr,cubic}。实际落盘值由实测决定"
+                    log "[dry-run] 只试用发送端已有算法。不会把测速并发或每连接限速设为系统参数"
+                else
+                    build_sysctl "$PROFILE" >&2
+                fi ;;
+            recover) log "[dry-run] 将恢复中断试用时保存的原值"; return 0 ;;
             rollback) log "[dry-run] 将恢复已有备份，未执行"; return 0 ;;
         esac
         if [[ "$CMD" == bench || "$CMD" == optimize ]]; then
@@ -2652,12 +2863,23 @@ main() {
         esac
     fi
 
+    if [[ "$CMD" == rollback || "$CMD" == tune || "$CMD" == recover ]]; then
+        ensure_dirs
+        exec 9>"$STATE_DIR/benchmark.lock"
+        flock -n 9 || die "存在进行中的任务，请稍后再试"
+    fi
+    if [[ "$CMD" != recover && -f "$STATE_DIR/adaptive.pending.json" ]] && cmd_mutates_system "$CMD"; then
+        die "仍有未完成的试用。请在任务退出后执行 recover"
+    fi
     # PID file (仅 bench/optimize 在前台跑时)。EXIT 时同时清理 PID 与临时密码文件。
     if [[ "$CMD" == "bench" || "$CMD" == "optimize" ]]; then
         ensure_dirs
         if command -v flock >/dev/null; then
             exec 9>"$STATE_DIR/benchmark.lock"
             flock -n 9 || die "同一状态目录已有测速任务，避免并发干扰"
+        fi
+        if [[ "$CMD" == optimize && -e "$STATE_DIR/adaptive.pending.json" ]]; then
+            die "仍有试用记录，请先核对状态并在任务结束后执行 recover"
         fi
         echo "$$" > "$PID_FILE"
         trap 'stop_remote_iperf3_if_started || true; rm -f "$PID_FILE"; _cleanup_tmp' EXIT
@@ -2669,6 +2891,7 @@ main() {
         bench)    cmd_bench || exit $? ;;
         optimize) cmd_optimize ;;
         rollback) cmd_rollback ;;
+        recover)  adaptive_recover ;;
         status)   cmd_status ;;
         watch)    cmd_watch ;;
         tail)     cmd_tail ;;
@@ -2696,6 +2919,8 @@ cmd_selftest() {
 
     log "检查测速模块和参数解析"
     _t "测速模块可用" "$(SERVER=localhost run_benchmark validate >/dev/null 2>&1 && echo yes || echo no)" "yes"
+    _t "系统调优模块" "$(python3 -IB "$ADAPTER" -h >/dev/null 2>&1 && echo yes || echo no)" "yes"
+    _t "调优默认择优" "$(parse_args optimize --server localhost; echo "$PROFILE")" "peak"
     _t "仅单流" "$(parse_args bench --server localhost --single --scan; echo "$MAX_PARALLEL")" "1"
     _t "peak 验收默认值" "$(parse_args bench --peak --server localhost; echo "$MAX_PARALLEL/$RETRANS_THRESHOLD/$TARGET_UTILIZATION")" "8/0.1/90"
     _t "peak 不动硬件" "$(parse_args tune --peak; echo "$NIC_TUNE")" "0"

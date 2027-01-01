@@ -296,7 +296,7 @@ class Benchmark:
         cmd = cfg.args(self.o, seconds, omit)
         try:
             p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               text=True, errors="replace", timeout=seconds + omit + 30)
+                               text=True, errors="replace", timeout=min(seconds + omit + 30, getattr(self, 'sample_timeout', math.inf)))
         except subprocess.TimeoutExpired as exc:
             raise ValueError("iperf3 超时") from exc
         try:
@@ -550,6 +550,14 @@ def cli():
         p.add_argument("--" + key, default="")
     p.add_argument("--window-max", default="96M")
     p.add_argument("--congestion-list", default="bbr,cubic")
+    p.add_argument('--adaptive', action='store_true')
+    p.add_argument('--dual', action='store_true')
+    p.add_argument('--run-id')
+    p.add_argument('--sysctl-file')
+    p.add_argument('--preferred', default='bbr')
+    p.add_argument('--max-rounds', type=int, default=3)
+    p.add_argument('--max-seconds', type=int, default=1800)
+    p.add_argument('--budget-mib', type=int, default=131072)
     o = p.parse_args()
     o.peak = o.profile == "peak"
     o.cpus = o.cpus.split()
@@ -574,7 +582,14 @@ def main():
             cfg = Setting(**data["best"].get("settings", {"streams": data["best"]["streams"]}))
             print(json.dumps(bench.sample(cfg, 10)))
             return 0
-        result = bench.run()
+        if o.adaptive:
+            if not o.peak or not o.run_id or not o.sysctl_file:
+                raise ValueError("缺少系统调优参数")
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import iperf3_optimize
+            result = iperf3_optimize.run(o, bench, sys.modules[__name__])
+        else:
+            result = bench.run()
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
         log(f"测速失败: {exc}")
         if o.validate or o.canary:
@@ -585,7 +600,7 @@ def main():
         bench.update(status="failed" if result["status"] == "failed" else "finished",
                      verdict=result["status"], finished=now(), best=result["best"])
     log(f'报告已保存到 {o.state_dir / "state.json"}')
-    if o.json:
+    if o.json and not o.adaptive:
         print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
     return EXIT[result["status"]]
 
